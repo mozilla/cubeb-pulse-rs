@@ -223,7 +223,7 @@ impl PulseContext {
             let _mainloop_lock = ctx.mainloop.lock_guard();
             if let Some(ref context) = ctx.context {
                 if let Ok(o) = context.get_server_info(PulseContext::server_info_cb, user_data) {
-                    ctx.operation_wait(None, &o);
+                    ctx.operation_wait(|| context.get_state().is_good(), &o);
                 }
             }
         }
@@ -329,7 +329,7 @@ impl PulseContext {
             context.set_subscribe_callback(update_collection, user_data);
 
             if let Ok(o) = context.subscribe(mask, success, &self.mainloop as *const _ as *mut _) {
-                self.operation_wait(None, &o);
+                self.operation_wait(|| context.get_state().is_good(), &o);
             } else {
                 cubeb_log!("Error: context subscribe failed");
                 return Err(Error::Error);
@@ -533,14 +533,14 @@ impl ContextOps for PulseContext {
             if let Ok(o) =
                 context.get_server_info(default_device_names, &mut user_data as *mut _ as *mut _)
             {
-                self.operation_wait(None, &o);
+                self.operation_wait(|| context.get_state().is_good(), &o);
             }
 
             if devtype.contains(DeviceType::OUTPUT) {
                 if let Ok(o) = context
                     .get_sink_info_list(add_output_device, &mut user_data as *mut _ as *mut _)
                 {
-                    self.operation_wait(None, &o);
+                    self.operation_wait(|| context.get_state().is_good(), &o);
                 }
             }
 
@@ -548,7 +548,7 @@ impl ContextOps for PulseContext {
                 if let Ok(o) = context
                     .get_source_info_list(add_input_device, &mut user_data as *mut _ as *mut _)
                 {
-                    self.operation_wait(None, &o);
+                    self.operation_wait(|| context.get_state().is_good(), &o);
                 }
             }
         }
@@ -724,7 +724,7 @@ impl PulseContext {
         let _mainloop_lock = self.mainloop.lock_guard();
         if let Some(ref context) = self.context {
             if let Ok(o) = context.drain(drain_complete, &self.mainloop as *const _ as *mut _) {
-                self.operation_wait(None, &o);
+                self.operation_wait(|| context.get_state().is_good(), &o);
             }
         }
         if let Some(ctx) = self.context.take() {
@@ -734,22 +734,12 @@ impl PulseContext {
         }
     }
 
-    pub fn operation_wait<'a, S>(&self, s: S, o: &pulse::Operation) -> bool
-    where
-        S: Into<Option<&'a pulse::Stream>>,
-    {
-        let stream = s.into();
+    /// Wait, with the mainloop lock held, until `o` completes or `is_good`
+    /// reports that the object it runs on has failed.
+    pub fn operation_wait(&self, is_good: impl Fn() -> bool, o: &pulse::Operation) -> bool {
         while o.get_state() == PA_OPERATION_RUNNING {
-            if let Some(ref context) = self.context {
-                if !context.get_state().is_good() {
-                    return false;
-                }
-            }
-
-            if let Some(stm) = stream {
-                if !stm.get_state().is_good() {
-                    return false;
-                }
+            if !is_good() {
+                return false;
             }
             self.mainloop.wait();
         }

@@ -871,7 +871,8 @@ impl StreamOps for PulseStream<'_> {
                     stream_success,
                     &self.context.mainloop as *const _ as *mut _,
                 ) {
-                    self.context.operation_wait(stm, &o);
+                    self.context
+                        .operation_wait(|| stm.get_state().is_good(), &o);
                 }
                 Ok(())
             }
@@ -1032,7 +1033,8 @@ impl PulseStream<'_> {
                 stream_success,
                 &self.context.mainloop as *const _ as *mut _,
             ) {
-                self.context.operation_wait(stream, &o);
+                self.context
+                    .operation_wait(|| stm.get_state().is_good(), &o);
             }
         }
     }
@@ -1060,7 +1062,9 @@ impl PulseStream<'_> {
             if let Ok(o) =
                 stm.update_timing_info(stream_success, &self.context.mainloop as *const _ as *mut _)
             {
-                r = self.context.operation_wait(stm, &o);
+                r = self
+                    .context
+                    .operation_wait(|| stm.get_state().is_good(), &o);
             }
 
             if !r {
@@ -1072,7 +1076,9 @@ impl PulseStream<'_> {
             if let Ok(o) =
                 stm.update_timing_info(stream_success, &self.context.mainloop as *const _ as *mut _)
             {
-                r = self.context.operation_wait(stm, &o);
+                r = self
+                    .context
+                    .operation_wait(|| stm.get_state().is_good(), &o);
             }
         }
 
@@ -1091,48 +1097,27 @@ impl PulseStream<'_> {
     }
 
     fn wait_until_ready(&self) -> bool {
-        fn wait_until_io_stream_ready(stm: &pulse::Stream, ctx: &PulseContext) -> bool {
-            if ctx.mainloop.is_null() {
+        // A failing context fails its streams too, so their state is enough.
+        let wait_until_io_stream_ready = |stm: &pulse::Stream| loop {
+            let state = stm.get_state();
+            if !state.is_good() {
                 return false;
             }
-
-            let context = match ctx.context {
-                Some(ref c) => c,
-                None => return false,
-            };
-
-            loop {
-                let state = stm.get_state();
-                if !state.is_good() {
-                    return false;
-                }
-                if state == pulse::StreamState::Ready {
-                    break;
-                }
-                if !context.get_state().is_good() {
-                    return false;
-                }
-                ctx.mainloop.wait();
+            if state == pulse::StreamState::Ready {
+                return true;
             }
-
-            true
-        }
+            self.context.mainloop.wait();
+        };
 
         // Wait for capture first so a simultaneous playback failure does not
         // hide an explicit capture denial.
-        if let Some(ref stm) = self.input_stream {
-            if !wait_until_io_stream_ready(stm, self.context) {
-                return false;
-            }
-        }
-
-        if let Some(ref stm) = self.output_stream {
-            if !wait_until_io_stream_ready(stm, self.context) {
-                return false;
-            }
-        }
-
-        true
+        self.input_stream
+            .as_ref()
+            .is_none_or(wait_until_io_stream_ready)
+            && self
+                .output_stream
+                .as_ref()
+                .is_none_or(wait_until_io_stream_ready)
     }
 
     #[allow(clippy::cognitive_complexity)]
