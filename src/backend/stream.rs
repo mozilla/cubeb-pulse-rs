@@ -710,8 +710,7 @@ impl Drop for StreamShared<'_> {
 
 impl StreamOps for PulseStream<'_> {
     fn start(&mut self) -> Result<()> {
-        fn output_preroll(a: &pulse::MainloopApi, e: *mut pa_defer_event, u: *mut c_void) {
-            let stm = unsafe { &*(u as *const StreamShared) };
+        fn output_preroll(a: &pulse::MainloopApi, e: *mut pa_defer_event, stm: &StreamShared<'_>) {
             let output_preroll_event = stm
                 .output_preroll_event
                 .swap(ptr::null_mut(), Ordering::AcqRel);
@@ -754,12 +753,14 @@ impl StreamOps for PulseStream<'_> {
             {
                 return Ok(());
             }
-            // stop() and Drop cancel the event before `shared` is released.
-            let output_preroll_event = shared
-                .context
-                .mainloop
-                .get_api()
-                .defer_new(output_preroll, shared as *const StreamShared as *mut c_void);
+            // SAFETY: stop() and Drop cancel the event before `shared` is released.
+            let output_preroll_event = unsafe {
+                shared
+                    .context
+                    .mainloop
+                    .get_api()
+                    .defer_new(output_preroll, shared)
+            };
             assert!(!output_preroll_event.is_null());
             shared
                 .output_preroll_event
