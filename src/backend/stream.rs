@@ -3,6 +3,7 @@
 // This program is made available under an ISC-style license.  See the
 // accompanying file LICENSE for details.
 
+use crate::backend::context::ContextShared;
 use crate::backend::cork_state::CorkState;
 use crate::backend::*;
 use cubeb_backend::{
@@ -283,7 +284,7 @@ pub struct PulseStream<'ctx> {
 /// on the mainloop thread.
 #[derive(Debug)]
 struct StreamShared<'ctx> {
-    context: &'ctx PulseContext,
+    context: &'ctx ContextShared,
     handle: *mut ffi::cubeb_stream,
     user_ptr: *mut c_void,
     data_callback: ffi::cubeb_data_callback,
@@ -451,6 +452,7 @@ impl<'ctx> PulseStream<'ctx> {
             .context
             .as_ref()
             .expect("stream_init initializes the context");
+        let context: &'ctx ContextShared = &context.shared;
 
         // Stable, versioned module-stream-restore.id for this application's
         // playback streams, so PulseAudio keys the remembered volume on a
@@ -531,7 +533,7 @@ impl<'ctx> PulseStream<'ctx> {
         let stm = Box::write(
             stm,
             PulseStream {
-                context: context as *const PulseContext as *mut ffi::cubeb,
+                context: context.handle,
                 user_ptr,
                 shared,
             },

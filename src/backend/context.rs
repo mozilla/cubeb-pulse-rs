@@ -11,10 +11,10 @@ use cubeb_backend::{
 use pulse::{self, ProplistExt};
 use pulse_ffi::*;
 use std::borrow::Cow;
-use std::default::Default;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::ptr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -30,24 +30,23 @@ fn log_cstr(s: *const c_char) -> Cow<'static, str> {
 
 pub const PULSE_OPS: Ops = capi_new!(PulseContext, PulseStream);
 
+/// The `cubeb` handle given to C. cubeb-backend turns every API call into a
+/// `&mut PulseContext`, so nothing PulseAudio callbacks or streams can reach
+/// lives here: that state is in `ContextShared`, which is only ever accessed
+/// through shared references.
 #[repr(C)]
 #[derive(Debug)]
 pub struct PulseContext {
     _ops: *const Ops,
-    pub mainloop: pulse::ThreadedMainloop,
-    pub context: Option<pulse::Context>,
-    default_sink_info: Mutex<Option<DefaultInfo>>,
-    pub context_name: Option<CString>,
-    input_collection_changed: Mutex<CollectionChanged>,
-    output_collection_changed: Mutex<CollectionChanged>,
-    pub default_sink_name: Option<CString>,
-    pub default_source_name: Option<CString>,
-    error: AtomicBool,
-    pub version_2_0_0: bool,
-    pub version_0_9_8: bool,
-    #[cfg(feature = "pulse-dlopen")]
-    pub libpulse: LibLoader,
+    // Stored behind an `Rc` rather than inline or in a `Box` so that pointers
+    // to it, held by PulseAudio and by streams, aren't invalidated when
+    // cubeb-backend reborrows this handle mutably. It is never cloned.
+    pub(super) shared: Rc<ContextShared>,
+    pub(super) context: Option<pulse::Context>,
     devids: Intern,
+    // Dropped last: freeing the mainloop in `shared` calls into libpulse.
+    #[cfg(feature = "pulse-dlopen")]
+    _libpulse: LibLoader,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -65,144 +64,234 @@ impl Default for CollectionChanged {
     }
 }
 
-impl PulseContext {
-    #[cfg(feature = "pulse-dlopen")]
-    fn _new(name: Option<CString>) -> Result<Box<Self>> {
-        let libpulse = match unsafe { open() } {
-            Some(libpulse) => libpulse,
-            None => {
-                cubeb_log!("libpulse not found");
-                return Err(Error::Error);
-            }
+/// Context state that PulseAudio callbacks and streams use, on the mainloop
+/// thread and on the caller's threads.
+#[derive(Debug)]
+pub(super) struct ContextShared {
+    pub(super) handle: *mut ffi::cubeb,
+    pub(super) mainloop: pulse::ThreadedMainloop,
+    pub(super) context_name: Option<CString>,
+    pub(super) version_0_9_8: bool,
+    version_2_0_0: bool,
+    error: AtomicBool,
+    default_sink_info: Mutex<Option<DefaultInfo>>,
+    default_sink_name: Mutex<Option<CString>>,
+    default_source_name: Mutex<Option<CString>>,
+    input_collection_changed: Mutex<CollectionChanged>,
+    output_collection_changed: Mutex<CollectionChanged>,
+}
+
+impl ContextShared {
+    fn new(handle: *mut ffi::cubeb, context_name: Option<CString>) -> Self {
+        let version_str = unsafe { CStr::from_ptr(pulse::library_version()) };
+        let version = semver::Version::parse(&version_str.to_string_lossy()).ok();
+        let at_least = |v| {
+            version.as_ref().is_some_and(|version| {
+                *version >= semver::Version::parse(v).expect("Failed to parse version")
+            })
         };
 
-        if let Some(path) = libpulse.path() {
-            cubeb_log!("libpulse loaded from {}", path.to_string_lossy());
-        } else {
-            cubeb_log!("libpulse loaded from unknown path");
+        ContextShared {
+            handle,
+            mainloop: pulse::ThreadedMainloop::new(),
+            context_name,
+            version_0_9_8: at_least("0.9.8"),
+            version_2_0_0: at_least("2.0.0"),
+            error: AtomicBool::new(true),
+            default_sink_info: Mutex::new(None),
+            default_sink_name: Mutex::new(None),
+            default_source_name: Mutex::new(None),
+            input_collection_changed: Mutex::default(),
+            output_collection_changed: Mutex::default(),
+        }
+    }
+
+    /// Wait, with the mainloop lock held, until `o` completes or `is_good`
+    /// reports that the object it runs on has failed.
+    pub(super) fn operation_wait(&self, is_good: impl Fn() -> bool, o: &pulse::Operation) -> bool {
+        while o.get_state() == PA_OPERATION_RUNNING {
+            if !is_good() {
+                return false;
+            }
+            self.mainloop.wait();
         }
 
-        let ctx = Box::new(PulseContext {
-            _ops: &PULSE_OPS,
-            libpulse,
-            mainloop: pulse::ThreadedMainloop::new(),
-            context: None,
-            default_sink_info: Mutex::new(None),
-            context_name: name,
-            input_collection_changed: Mutex::default(),
-            output_collection_changed: Mutex::default(),
-            default_sink_name: None,
-            default_source_name: None,
-            error: AtomicBool::new(true),
-            version_0_9_8: false,
-            version_2_0_0: false,
-            devids: Intern::new(),
-        });
-
-        Ok(ctx)
+        true
     }
 
-    #[cfg(not(feature = "pulse-dlopen"))]
-    fn _new(name: Option<CString>) -> Result<Box<Self>> {
-        Ok(Box::new(PulseContext {
-            _ops: &PULSE_OPS,
-            mainloop: pulse::ThreadedMainloop::new(),
-            context: None,
-            default_sink_info: Mutex::new(None),
-            context_name: name,
-            input_collection_changed: Mutex::default(),
-            output_collection_changed: Mutex::default(),
-            default_sink_name: None,
-            default_source_name: None,
-            error: AtomicBool::new(true),
-            version_0_9_8: false,
-            version_2_0_0: false,
-            devids: Intern::new(),
-        }))
+    fn notify_collection_changed(&self, which: &Mutex<CollectionChanged>) {
+        // Copy out so the callback can re-register without deadlocking.
+        let CollectionChanged { callback, user_ptr } = *which.lock().unwrap();
+        if let Some(callback) = callback {
+            unsafe { callback(self.handle, user_ptr) };
+        }
     }
 
-    fn server_info_cb(context: &pulse::Context, info: Option<&pulse::ServerInfo>, u: *mut c_void) {
-        fn sink_info_cb(_: &pulse::Context, i: *const pulse::SinkInfo, eol: i32, u: *mut c_void) {
-            let ctx = unsafe { &mut *(u as *mut PulseContext) };
-            if eol == 0 {
-                let info = unsafe { &*i };
-                cubeb_log!(
-                    "PulseAudio default sink info: name={}, description={}, driver={}, latency={}",
-                    log_cstr(info.name),
-                    log_cstr(info.description),
-                    log_cstr(info.driver),
-                    info.latency
-                );
-                *ctx.default_sink_info.lock().unwrap() = Some(DefaultInfo {
-                    sample_spec: info.sample_spec,
-                    channel_map: info.channel_map,
-                });
+    fn state_from_port(&self, i: *const pa_port_info) -> ffi::cubeb_device_state {
+        if !i.is_null() {
+            let info = unsafe { *i };
+            if self.version_2_0_0 && info.available == PA_PORT_AVAILABLE_NO {
+                ffi::CUBEB_DEVICE_STATE_UNPLUGGED
+            } else {
+                ffi::CUBEB_DEVICE_STATE_ENABLED
             }
+        } else {
+            ffi::CUBEB_DEVICE_STATE_ENABLED
+        }
+    }
+}
+
+fn server_info_cb(context: &pulse::Context, info: Option<&pulse::ServerInfo>, u: *mut c_void) {
+    let ctx = unsafe { &*(u as *const ContextShared) };
+    fn sink_info_cb(_: &pulse::Context, i: *const pulse::SinkInfo, eol: i32, u: *mut c_void) {
+        let ctx = unsafe { &*(u as *const ContextShared) };
+        if eol == 0 {
+            let info = unsafe { &*i };
+            cubeb_log!(
+                "PulseAudio default sink info: name={}, description={}, driver={}, latency={}",
+                log_cstr(info.name),
+                log_cstr(info.description),
+                log_cstr(info.driver),
+                info.latency
+            );
+            *ctx.default_sink_info.lock().unwrap() = Some(DefaultInfo {
+                sample_spec: info.sample_spec,
+                channel_map: info.channel_map,
+            });
+        }
+        ctx.mainloop.signal();
+    }
+
+    // If info is None, then an error occured.
+    let Some(info) = info else {
+        ctx.mainloop.signal();
+        return;
+    };
+
+    cubeb_log!(
+        "PulseAudio server info: server_name={}, server_version={}, default_sink_name={}, default_source_name={}",
+        log_cstr(info.server_name),
+        log_cstr(info.server_version),
+        log_cstr(info.default_sink_name),
+        log_cstr(info.default_source_name)
+    );
+
+    // Check if default devices changed, and call the appropriate callback if present.
+    let new_sink_name = try_cstr_from(info.default_sink_name).map(|s| s.to_owned());
+    let new_source_name = try_cstr_from(info.default_source_name).map(|s| s.to_owned());
+
+    let update = |name: &Mutex<Option<CString>>, new_name: Option<CString>| {
+        let mut name = name.lock().unwrap();
+        let changed = *name != new_name;
+        *name = new_name;
+        changed
+    };
+    let sink_changed = update(&ctx.default_sink_name, new_sink_name);
+    let source_changed = update(&ctx.default_source_name, new_source_name);
+
+    if sink_changed {
+        ctx.notify_collection_changed(&ctx.output_collection_changed);
+    }
+
+    if source_changed {
+        ctx.notify_collection_changed(&ctx.input_collection_changed);
+    }
+
+    // Fire-and-forget: detach to release our ref without canceling.
+    // PulseAudio holds its own ref while the operation is in flight;
+    // context_destroy's drain ensures it completes before teardown.
+    match context.get_sink_info_by_name(try_cstr_from(info.default_sink_name), sink_info_cb, u) {
+        Ok(o) => o.detach(),
+        Err(e) => {
+            cubeb_log!("Error: get_sink_info_by_name failed: {}", e);
             ctx.mainloop.signal();
         }
+    }
+}
 
-        if let Some(info) = info {
-            let ctx = unsafe { &mut *(u as *mut PulseContext) };
-            cubeb_log!(
-                "PulseAudio server info: server_name={}, server_version={}, default_sink_name={}, default_source_name={}",
-                log_cstr(info.server_name),
-                log_cstr(info.server_version),
-                log_cstr(info.default_sink_name),
-                log_cstr(info.default_source_name)
-            );
-
-            // Check if default devices changed, and call the appropriate callback if present.
-            let new_sink_name = try_cstr_from(info.default_sink_name).map(|s| s.to_owned());
-            let new_source_name = try_cstr_from(info.default_source_name).map(|s| s.to_owned());
-
-            let sink_changed = ctx.default_sink_name != new_sink_name;
-            let source_changed = ctx.default_source_name != new_source_name;
-
-            ctx.default_sink_name = new_sink_name;
-            ctx.default_source_name = new_source_name;
-
-            if sink_changed {
-                ctx.notify_collection_changed(&ctx.output_collection_changed);
+fn update_collection(
+    context: &pulse::Context,
+    event: pulse::SubscriptionEvent,
+    index: u32,
+    u: *mut c_void,
+) {
+    let ctx = unsafe { &*(u as *const ContextShared) };
+    let (f, t) = (event.event_facility(), event.event_type());
+    if (f == pulse::SubscriptionEventFacility::Source)
+        | (f == pulse::SubscriptionEventFacility::Sink)
+    {
+        if (t == pulse::SubscriptionEventType::Remove) | (t == pulse::SubscriptionEventType::New) {
+            if log_enabled() {
+                let op = if t == pulse::SubscriptionEventType::New {
+                    "Adding"
+                } else {
+                    "Removing"
+                };
+                let dev = if f == pulse::SubscriptionEventFacility::Sink {
+                    "sink"
+                } else {
+                    "source "
+                };
+                cubeb_log!("{} {} index {}", op, dev, index);
             }
 
-            if source_changed {
+            if f == pulse::SubscriptionEventFacility::Source {
                 ctx.notify_collection_changed(&ctx.input_collection_changed);
             }
-
-            // Fire-and-forget: detach to release our ref without canceling.
-            // PulseAudio holds its own ref while the operation is in flight;
-            // context_destroy's drain ensures it completes before teardown.
-            match context.get_sink_info_by_name(
-                try_cstr_from(info.default_sink_name),
-                sink_info_cb,
-                u,
-            ) {
-                Ok(o) => o.detach(),
-                Err(e) => {
-                    cubeb_log!("Error: get_sink_info_by_name failed: {}", e);
-                    ctx.mainloop.signal();
-                }
+            if f == pulse::SubscriptionEventFacility::Sink {
+                ctx.notify_collection_changed(&ctx.output_collection_changed);
             }
-        } else {
-            // If info is None, then an error occured.
-            let ctx = unsafe { &mut *(u as *mut PulseContext) };
-            ctx.mainloop.signal();
         }
+    } else if (f == pulse::SubscriptionEventFacility::Server)
+        && (t == pulse::SubscriptionEventType::Change)
+    {
+        cubeb_log!("Server changed {}", index as i32);
+        // Fire-and-forget: detach to release our ref without canceling.
+        // context_destroy's drain ensures it completes before teardown.
+        match context.get_server_info(server_info_cb, u) {
+            Ok(o) => o.detach(),
+            Err(e) => {
+                cubeb_log!("Error: get_server_info ignored failure: {}", e);
+            }
+        }
+    }
+}
+
+impl PulseContext {
+    fn _new(name: Option<CString>) -> Result<Box<Self>> {
+        #[cfg(feature = "pulse-dlopen")]
+        let libpulse = {
+            let Some(libpulse) = (unsafe { open() }) else {
+                cubeb_log!("libpulse not found");
+                return Err(Error::Error);
+            };
+            if let Some(path) = libpulse.path() {
+                cubeb_log!("libpulse loaded from {}", path.to_string_lossy());
+            } else {
+                cubeb_log!("libpulse loaded from unknown path");
+            }
+            libpulse
+        };
+
+        let mut ctx = Box::<Self>::new_uninit();
+        let shared = Rc::new(ContextShared::new(ctx.as_mut_ptr().cast(), name));
+        Ok(Box::write(
+            ctx,
+            PulseContext {
+                _ops: &PULSE_OPS,
+                shared,
+                context: None,
+                devids: Intern::new(),
+                #[cfg(feature = "pulse-dlopen")]
+                _libpulse: libpulse,
+            },
+        ))
     }
 
     fn new(name: Option<&CStr>) -> Result<Box<Self>> {
-        let name = name.map(|s| s.to_owned());
-        let mut ctx = PulseContext::_new(name)?;
+        let mut ctx = PulseContext::_new(name.map(CStr::to_owned))?;
 
-        let version_str = unsafe { CStr::from_ptr(pulse::library_version()) };
-        if let Ok(version) = semver::Version::parse(&version_str.to_string_lossy()) {
-            ctx.version_0_9_8 =
-                version >= semver::Version::parse("0.9.8").expect("Failed to parse version");
-            ctx.version_2_0_0 =
-                version >= semver::Version::parse("2.0.0").expect("Failed to parse version");
-        }
-
-        if ctx.mainloop.start().is_err() {
+        if ctx.shared.mainloop.start().is_err() {
             cubeb_log!("Error: couldn't start pulse's mainloop");
             return Err(Error::Error);
         }
@@ -215,12 +304,15 @@ impl PulseContext {
         /* server_info_callback performs a second async query,
          * which is responsible for initializing default_sink_info
          * and signalling the mainloop to end the wait. */
-        let user_data: *mut c_void = ctx.as_mut() as *mut _ as *mut _;
         {
-            let _mainloop_lock = ctx.mainloop.lock_guard();
+            let shared = &*ctx.shared;
+            let _mainloop_lock = shared.mainloop.lock_guard();
             if let Some(ref context) = ctx.context {
-                if let Ok(o) = context.get_server_info(PulseContext::server_info_cb, user_data) {
-                    ctx.operation_wait(|| context.get_state().is_good(), &o);
+                // context_destroy drains this operation and the follow-up
+                // query before `shared` is dropped.
+                let userdata = shared as *const ContextShared as *mut c_void;
+                if let Ok(o) = context.get_server_info(server_info_cb, userdata) {
+                    shared.operation_wait(|| context.get_state().is_good(), &o);
                 }
             }
         }
@@ -234,77 +326,27 @@ impl PulseContext {
         Ok(ctx)
     }
 
-    fn subscribe_notifications(&mut self, mask: pulse::SubscriptionMask) -> Result<()> {
-        fn update_collection(
-            _: &pulse::Context,
-            event: pulse::SubscriptionEvent,
-            index: u32,
-            user_data: *mut c_void,
-        ) {
-            let ctx = unsafe { &mut *(user_data as *mut PulseContext) };
-
-            let (f, t) = (event.event_facility(), event.event_type());
-            if (f == pulse::SubscriptionEventFacility::Source)
-                | (f == pulse::SubscriptionEventFacility::Sink)
-            {
-                if (t == pulse::SubscriptionEventType::Remove)
-                    | (t == pulse::SubscriptionEventType::New)
-                {
-                    if log_enabled() {
-                        let op = if t == pulse::SubscriptionEventType::New {
-                            "Adding"
-                        } else {
-                            "Removing"
-                        };
-                        let dev = if f == pulse::SubscriptionEventFacility::Sink {
-                            "sink"
-                        } else {
-                            "source "
-                        };
-                        cubeb_log!("{} {} index {}", op, dev, index);
-                    }
-
-                    if f == pulse::SubscriptionEventFacility::Source {
-                        ctx.notify_collection_changed(&ctx.input_collection_changed);
-                    }
-                    if f == pulse::SubscriptionEventFacility::Sink {
-                        ctx.notify_collection_changed(&ctx.output_collection_changed);
-                    }
-                }
-            } else if (f == pulse::SubscriptionEventFacility::Server)
-                && (t == pulse::SubscriptionEventType::Change)
-            {
-                cubeb_log!("Server changed {}", index as i32);
-                let user_data: *mut c_void = ctx as *mut _ as *mut _;
-                if let Some(ref context) = ctx.context {
-                    // Fire-and-forget: detach to release our ref without canceling.
-                    // context_destroy's drain ensures it completes before teardown.
-                    match context.get_server_info(PulseContext::server_info_cb, user_data) {
-                        Ok(o) => o.detach(),
-                        Err(e) => {
-                            cubeb_log!("Error: get_server_info ignored failure: {}", e);
-                        }
-                    }
-                }
-            }
-        }
-
-        fn success(_: &pulse::Context, success: i32, user_data: *mut c_void) {
-            let mainloop = unsafe { &*(user_data as *const pulse::ThreadedMainloop) };
+    fn subscribe_notifications(&self, mask: pulse::SubscriptionMask) -> Result<()> {
+        fn success(_: &pulse::Context, success: i32, u: *mut c_void) {
+            let mainloop = unsafe { &*(u as *const pulse::ThreadedMainloop) };
             if success != 1 {
                 cubeb_log!("subscribe_success ignored failure: {}", success);
             }
             mainloop.signal();
         }
 
-        let user_data: *mut c_void = self as *const _ as *mut _;
+        let shared = &*self.shared;
         if let Some(ref context) = self.context {
-            let _mainloop_lock = self.mainloop.lock_guard();
+            let _mainloop_lock = shared.mainloop.lock_guard();
 
-            context.set_subscribe_callback(update_collection, user_data);
+            // context_destroy clears the subscribe callback before `shared`
+            // is dropped, and the subscribe operation is waited for or
+            // cancelled before returning.
+            context.set_subscribe_callback(update_collection, shared as *const _ as *mut _);
 
-            if let Ok(o) = context.subscribe(mask, success, &self.mainloop as *const _ as *mut _) {
-                self.operation_wait(|| context.get_state().is_good(), &o);
+            if let Ok(o) = context.subscribe(mask, success, &shared.mainloop as *const _ as *mut _)
+            {
+                shared.operation_wait(|| context.get_state().is_good(), &o);
             } else {
                 cubeb_log!("Error: context subscribe failed");
                 return Err(Error::Error);
@@ -329,7 +371,7 @@ impl ContextOps for PulseContext {
     }
 
     fn max_channel_count(&mut self) -> Result<u32> {
-        match *self.default_sink_info.lock().unwrap() {
+        match *self.shared.default_sink_info.lock().unwrap() {
             Some(ref info) => Ok(u32::from(info.channel_map.channels)),
             None => {
                 cubeb_log!("Error: couldn't get the max channel count");
@@ -344,7 +386,7 @@ impl ContextOps for PulseContext {
     }
 
     fn preferred_sample_rate(&mut self) -> Result<u32> {
-        match *self.default_sink_info.lock().unwrap() {
+        match *self.shared.default_sink_info.lock().unwrap() {
             Some(ref info) => Ok(info.sample_spec.rate),
             None => {
                 cubeb_log!("Error: Couldn't get the preferred sample rate");
@@ -430,30 +472,31 @@ impl ContextOps for PulseContext {
         }
 
         let data = PulseDevListData {
-            context: self,
+            context: &self.shared,
             list: Mutex::default(),
         };
         let user_data = &data as *const PulseDevListData as *mut c_void;
 
         if let Some(ref context) = self.context {
-            let _mainloop_lock = self.mainloop.lock_guard();
+            let shared = &*self.shared;
+            let _mainloop_lock = shared.mainloop.lock_guard();
             let context_is_good = || context.get_state().is_good();
 
             // For each operation below, `data` outlives it: either it
             // completes in operation_wait, or dropping it cancels it.
             if let Ok(o) = context.get_server_info(default_device_names, user_data) {
-                self.operation_wait(context_is_good, &o);
+                shared.operation_wait(context_is_good, &o);
             }
 
             if devtype.contains(DeviceType::OUTPUT) {
                 if let Ok(o) = context.get_sink_info_list(add_output_device, user_data) {
-                    self.operation_wait(context_is_good, &o);
+                    shared.operation_wait(context_is_good, &o);
                 }
             }
 
             if devtype.contains(DeviceType::INPUT) {
                 if let Ok(o) = context.get_source_info_list(add_input_device, user_data) {
-                    self.operation_wait(context_is_good, &o);
+                    shared.operation_wait(context_is_good, &o);
                 }
             }
         }
@@ -536,7 +579,7 @@ impl ContextOps for PulseContext {
         state_callback: ffi::cubeb_state_callback,
         user_ptr: *mut c_void,
     ) -> Result<Stream> {
-        if self.error.load(Ordering::Relaxed) {
+        if self.shared.error.load(Ordering::Relaxed) {
             self.context_init()?;
         }
 
@@ -561,22 +604,23 @@ impl ContextOps for PulseContext {
         cb: ffi::cubeb_device_collection_changed_callback,
         user_ptr: *mut c_void,
     ) -> Result<()> {
+        let shared = &*self.shared;
         let new = CollectionChanged {
             callback: cb,
             user_ptr,
         };
-        let old_input = *self.input_collection_changed.lock().unwrap();
-        let old_output = *self.output_collection_changed.lock().unwrap();
+        let old_input = *shared.input_collection_changed.lock().unwrap();
+        let old_output = *shared.output_collection_changed.lock().unwrap();
 
         if devtype.contains(DeviceType::INPUT) {
-            *self.input_collection_changed.lock().unwrap() = new;
+            *shared.input_collection_changed.lock().unwrap() = new;
         }
         if devtype.contains(DeviceType::OUTPUT) {
-            *self.output_collection_changed.lock().unwrap() = new;
+            *shared.output_collection_changed.lock().unwrap() = new;
         }
 
         let mut mask = pulse::SubscriptionMask::empty();
-        if self
+        if shared
             .input_collection_changed
             .lock()
             .unwrap()
@@ -585,7 +629,7 @@ impl ContextOps for PulseContext {
         {
             mask |= pulse::SubscriptionMask::SOURCE;
         }
-        if self
+        if shared
             .output_collection_changed
             .lock()
             .unwrap()
@@ -599,8 +643,8 @@ impl ContextOps for PulseContext {
         mask |= pulse::SubscriptionMask::SERVER;
 
         if let Err(e) = self.subscribe_notifications(mask) {
-            *self.input_collection_changed.lock().unwrap() = old_input;
-            *self.output_collection_changed.lock().unwrap() = old_output;
+            *shared.input_collection_changed.lock().unwrap() = old_input;
+            *shared.output_collection_changed.lock().unwrap() = old_output;
             return Err(e);
         }
 
@@ -612,13 +656,15 @@ impl Drop for PulseContext {
     fn drop(&mut self) {
         self.context_destroy();
 
+        let shared = &*self.shared;
         assert!(
-            self.input_collection_changed
+            shared
+                .input_collection_changed
                 .lock()
                 .unwrap()
                 .callback
                 .is_none()
-                && self
+                && shared
                     .output_collection_changed
                     .lock()
                     .unwrap()
@@ -626,8 +672,8 @@ impl Drop for PulseContext {
                     .is_none()
         );
 
-        if !self.mainloop.is_null() {
-            self.mainloop.stop();
+        if !shared.mainloop.is_null() {
+            shared.mainloop.stop();
         }
     }
 }
@@ -636,7 +682,7 @@ impl PulseContext {
     /* Initialize PulseAudio Context */
     fn context_init(&mut self) -> Result<()> {
         fn error_state(c: &pulse::Context, u: *mut c_void) {
-            let ctx = unsafe { &*(u as *const PulseContext) };
+            let ctx = unsafe { &*(u as *const ContextShared) };
             if !c.get_state().is_good() {
                 ctx.error.store(true, Ordering::Relaxed);
             }
@@ -644,33 +690,29 @@ impl PulseContext {
         }
 
         if self.context.is_some() {
-            debug_assert!(self.error.load(Ordering::Relaxed));
+            debug_assert!(self.shared.error.load(Ordering::Relaxed));
             self.context_destroy();
         }
 
-        self.context = {
-            let name = self.context_name.as_ref().map(|s| s.as_ref());
-            pulse::Context::new(&self.mainloop.get_api(), name)
-        };
+        self.context = pulse::Context::new(
+            &self.shared.mainloop.get_api(),
+            self.shared.context_name.as_deref(),
+        );
 
-        let context_ptr: *mut c_void = self as *mut _ as *mut _;
-        if self.context.is_none() {
+        let Some(ref context) = self.context else {
             cubeb_log!("Error: couldn't create pulse's context");
             return Err(Error::Error);
-        }
+        };
 
         let ready = {
-            let _mainloop_lock = self.mainloop.lock_guard();
-            let connected = if let Some(ref context) = self.context {
-                context.set_state_callback(error_state, context_ptr);
-                context
-                    .connect(None, pulse::ContextFlags::empty(), ptr::null())
-                    .is_ok()
-            } else {
-                false
-            };
-
-            connected && self.wait_until_context_ready()
+            let _mainloop_lock = self.shared.mainloop.lock_guard();
+            // context_destroy clears the state callback before `shared` is
+            // dropped.
+            context.set_state_callback(error_state, Rc::as_ptr(&self.shared) as *mut c_void);
+            context
+                .connect(None, pulse::ContextFlags::empty(), ptr::null())
+                .is_ok()
+                && self.wait_until_context_ready()
         };
 
         if !ready {
@@ -679,7 +721,7 @@ impl PulseContext {
             return Err(Error::Error);
         }
 
-        self.error.store(false, Ordering::Relaxed);
+        self.shared.error.store(false, Ordering::Relaxed);
 
         Ok(())
     }
@@ -690,10 +732,13 @@ impl PulseContext {
             mainloop.signal();
         }
 
-        let _mainloop_lock = self.mainloop.lock_guard();
+        let shared = &*self.shared;
+        let _mainloop_lock = shared.mainloop.lock_guard();
         if let Some(ctx) = self.context.take() {
-            if let Ok(o) = ctx.drain(drain_complete, &self.mainloop as *const _ as *mut _) {
-                self.operation_wait(|| ctx.get_state().is_good(), &o);
+            // The drain completes in operation_wait, or dropping it cancels
+            // it.
+            if let Ok(o) = ctx.drain(drain_complete, &shared.mainloop as *const _ as *mut _) {
+                shared.operation_wait(|| ctx.get_state().is_good(), &o);
             }
             ctx.clear_state_callback();
             ctx.clear_subscribe_callback();
@@ -702,20 +747,7 @@ impl PulseContext {
         }
     }
 
-    /// Wait, with the mainloop lock held, until `o` completes or `is_good`
-    /// reports that the object it runs on has failed.
-    pub fn operation_wait(&self, is_good: impl Fn() -> bool, o: &pulse::Operation) -> bool {
-        while o.get_state() == PA_OPERATION_RUNNING {
-            if !is_good() {
-                return false;
-            }
-            self.mainloop.wait();
-        }
-
-        true
-    }
-
-    pub fn wait_until_context_ready(&self) -> bool {
+    fn wait_until_context_ready(&self) -> bool {
         if let Some(ref context) = self.context {
             loop {
                 let state = context.get_state();
@@ -725,32 +757,11 @@ impl PulseContext {
                 if state == pulse::ContextState::Ready {
                     break;
                 }
-                self.mainloop.wait();
+                self.shared.mainloop.wait();
             }
         }
 
         true
-    }
-
-    fn notify_collection_changed(&self, which: &Mutex<CollectionChanged>) {
-        // Copy out so the callback can re-register without deadlocking.
-        let CollectionChanged { callback, user_ptr } = *which.lock().unwrap();
-        if let Some(callback) = callback {
-            unsafe { callback(self as *const Self as *mut ffi::cubeb, user_ptr) };
-        }
-    }
-
-    fn state_from_port(&self, i: *const pa_port_info) -> ffi::cubeb_device_state {
-        if !i.is_null() {
-            let info = unsafe { *i };
-            if self.version_2_0_0 && info.available == PA_PORT_AVAILABLE_NO {
-                ffi::CUBEB_DEVICE_STATE_UNPLUGGED
-            } else {
-                ffi::CUBEB_DEVICE_STATE_ENABLED
-            }
-        } else {
-            ffi::CUBEB_DEVICE_STATE_ENABLED
-        }
     }
 }
 
@@ -773,7 +784,7 @@ struct DevList {
 }
 
 struct PulseDevListData<'a> {
-    context: &'a PulseContext,
+    context: &'a ContextShared,
     list: Mutex<DevList>,
 }
 
