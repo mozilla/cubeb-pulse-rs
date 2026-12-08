@@ -321,8 +321,7 @@ impl<'ctx> PulseStream<'ctx> {
         state_callback: ffi::cubeb_state_callback,
         user_ptr: *mut c_void,
     ) -> Result<Box<Self>> {
-        fn check_error(s: &pulse::Stream, u: *mut c_void) {
-            let stm = unsafe { &*(u as *const StreamShared) };
+        fn check_error(s: &pulse::Stream, stm: &StreamShared<'_>) {
             if !s.get_state().is_good() {
                 cubeb_alog!("Calling error callback");
                 stm.change_state(ffi::CUBEB_STATE_ERROR);
@@ -330,8 +329,7 @@ impl<'ctx> PulseStream<'ctx> {
             stm.context.mainloop.signal();
         }
 
-        fn check_input_error(s: &pulse::Stream, u: *mut c_void) {
-            let stm = unsafe { &*(u as *const StreamShared) };
+        fn check_input_error(s: &pulse::Stream, stm: &StreamShared<'_>) {
             // PulseAudio invokes this callback under the mainloop lock. Capture
             // errno here before another operation can replace the context error.
             if s.get_state() == pulse::StreamState::Failed {
@@ -342,10 +340,10 @@ impl<'ctx> PulseStream<'ctx> {
                     }
                 }
             }
-            check_error(s, u);
+            check_error(s, stm);
         }
 
-        fn read_data(s: &pulse::Stream, nbytes: usize, u: *mut c_void) {
+        fn read_data(s: &pulse::Stream, nbytes: usize, stm: &StreamShared<'_>) {
             fn read_from_input(
                 s: &pulse::Stream,
                 buffer: *mut *const c_void,
@@ -360,7 +358,6 @@ impl<'ctx> PulseStream<'ctx> {
             }
 
             cubeb_alogv!("Input callback buffer size {}", nbytes);
-            let stm = unsafe { &*(u as *const StreamShared) };
             if stm.shutdown.load(Ordering::Relaxed) {
                 return;
             }
@@ -413,9 +410,8 @@ impl<'ctx> PulseStream<'ctx> {
             }
         }
 
-        fn write_data(_: &pulse::Stream, nbytes: usize, u: *mut c_void) {
+        fn write_data(_: &pulse::Stream, nbytes: usize, stm: &StreamShared<'_>) {
             cubeb_alogv!("Output callback to be written buffer size {}", nbytes);
-            let stm = unsafe { &*(u as *const StreamShared) };
             if stm.shutdown.load(Ordering::Relaxed) || stm.state() != ffi::CUBEB_STATE_STARTED {
                 return;
             }
@@ -544,14 +540,15 @@ impl<'ctx> PulseStream<'ctx> {
         // locks again.
         let _mainloop_lock = context.mainloop.lock_guard();
 
-        // PulseStream's Drop clears the callbacks registered below under the
-        // mainloop lock before `shared` is released.
-        let userdata = shared as *const StreamShared as *mut c_void;
+        // SAFETY, for the callback registrations below: PulseStream's Drop
+        // clears them under the mainloop lock before `shared` is released.
 
         // Setup output stream
         if let Some(ref s) = shared.output_stream {
-            s.set_state_callback(check_error, userdata);
-            s.set_write_callback(write_data, userdata);
+            unsafe {
+                s.set_state_callback(check_error, shared);
+                s.set_write_callback(write_data, shared);
+            }
 
             let buffer_size_bytes = latency_frames * output_sample_spec.frame_size() as u32;
 
@@ -583,8 +580,10 @@ impl<'ctx> PulseStream<'ctx> {
 
         // Set up input stream
         if let Some(ref s) = shared.input_stream {
-            s.set_state_callback(check_input_error, userdata);
-            s.set_read_callback(read_data, userdata);
+            unsafe {
+                s.set_state_callback(check_input_error, shared);
+                s.set_read_callback(read_data, shared);
+            }
 
             let buffer_size_bytes = latency_frames * input_sample_spec.frame_size() as u32;
             let battr = pa_buffer_attr {
@@ -889,7 +888,8 @@ impl StreamOps for PulseStream<'_> {
             Some(ref stm) => {
                 let mainloop = &shared.context.mainloop;
                 let _mainloop_lock = mainloop.lock_guard();
-                if let Ok(o) = stm.set_name(name, stream_success, mainloop as *const _ as *mut _) {
+                // SAFETY: the mainloop outlives the stream.
+                if let Ok(o) = unsafe { stm.set_name(name, stream_success, mainloop) } {
                     shared
                         .context
                         .operation_wait(|| stm.get_state().is_good(), &o);
@@ -1080,11 +1080,14 @@ impl StreamShared<'_> {
 
     fn cork_stream(&self, stream: Option<&pulse::Stream>, state: CorkState) {
         if let Some(stm) = stream {
-            if let Ok(o) = stm.cork(
-                state.is_cork() as i32,
-                stream_success,
-                &self.context.mainloop as *const _ as *mut _,
-            ) {
+            // SAFETY: the mainloop outlives the stream.
+            if let Ok(o) = unsafe {
+                stm.cork(
+                    state.is_cork() as i32,
+                    stream_success,
+                    &self.context.mainloop,
+                )
+            } {
                 self.context
                     .operation_wait(|| stm.get_state().is_good(), &o);
             }
@@ -1111,8 +1114,8 @@ impl StreamShared<'_> {
         let mut r = false;
 
         if let Some(ref stm) = self.output_stream {
-            if let Ok(o) =
-                stm.update_timing_info(stream_success, &self.context.mainloop as *const _ as *mut _)
+            // SAFETY: the mainloop outlives the stream.
+            if let Ok(o) = unsafe { stm.update_timing_info(stream_success, &self.context.mainloop) }
             {
                 r = self
                     .context
@@ -1125,8 +1128,8 @@ impl StreamShared<'_> {
         }
 
         if let Some(ref stm) = self.input_stream {
-            if let Ok(o) =
-                stm.update_timing_info(stream_success, &self.context.mainloop as *const _ as *mut _)
+            // SAFETY: the mainloop outlives the stream.
+            if let Ok(o) = unsafe { stm.update_timing_info(stream_success, &self.context.mainloop) }
             {
                 r = self
                     .context
@@ -1333,8 +1336,7 @@ impl StreamShared<'_> {
     }
 }
 
-fn stream_success(_: &pulse::Stream, success: i32, u: *mut c_void) {
-    let mainloop = unsafe { &*(u as *const pulse::ThreadedMainloop) };
+fn stream_success(_: &pulse::Stream, success: i32, mainloop: &pulse::ThreadedMainloop) {
     if success != 1 {
         cubeb_log!("stream_success ignored failure: {}", success);
     }
