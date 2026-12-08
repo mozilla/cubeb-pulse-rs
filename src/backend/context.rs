@@ -11,11 +11,12 @@ use cubeb_backend::{
 use pulse::{self, ProplistExt};
 use pulse_ffi::*;
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::default::Default;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 #[derive(Debug)]
 pub struct DefaultInfo {
@@ -35,20 +36,33 @@ pub struct PulseContext {
     _ops: *const Ops,
     pub mainloop: pulse::ThreadedMainloop,
     pub context: Option<pulse::Context>,
-    pub default_sink_info: Option<DefaultInfo>,
+    default_sink_info: Mutex<Option<DefaultInfo>>,
     pub context_name: Option<CString>,
-    pub input_collection_changed_callback: ffi::cubeb_device_collection_changed_callback,
-    pub input_collection_changed_user_ptr: *mut c_void,
-    pub output_collection_changed_callback: ffi::cubeb_device_collection_changed_callback,
-    pub output_collection_changed_user_ptr: *mut c_void,
+    input_collection_changed: Mutex<CollectionChanged>,
+    output_collection_changed: Mutex<CollectionChanged>,
     pub default_sink_name: Option<CString>,
     pub default_source_name: Option<CString>,
-    pub error: bool,
+    error: AtomicBool,
     pub version_2_0_0: bool,
     pub version_0_9_8: bool,
     #[cfg(feature = "pulse-dlopen")]
     pub libpulse: LibLoader,
-    devids: RefCell<Intern>,
+    devids: Intern,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CollectionChanged {
+    callback: ffi::cubeb_device_collection_changed_callback,
+    user_ptr: *mut c_void,
+}
+
+impl Default for CollectionChanged {
+    fn default() -> Self {
+        CollectionChanged {
+            callback: None,
+            user_ptr: ptr::null_mut(),
+        }
+    }
 }
 
 impl PulseContext {
@@ -73,18 +87,16 @@ impl PulseContext {
             libpulse,
             mainloop: pulse::ThreadedMainloop::new(),
             context: None,
-            default_sink_info: None,
+            default_sink_info: Mutex::new(None),
             context_name: name,
-            input_collection_changed_callback: None,
-            input_collection_changed_user_ptr: ptr::null_mut(),
-            output_collection_changed_callback: None,
-            output_collection_changed_user_ptr: ptr::null_mut(),
+            input_collection_changed: Mutex::default(),
+            output_collection_changed: Mutex::default(),
             default_sink_name: None,
             default_source_name: None,
-            error: true,
+            error: AtomicBool::new(true),
             version_0_9_8: false,
             version_2_0_0: false,
-            devids: RefCell::new(Intern::new()),
+            devids: Intern::new(),
         });
 
         Ok(ctx)
@@ -96,18 +108,16 @@ impl PulseContext {
             _ops: &PULSE_OPS,
             mainloop: pulse::ThreadedMainloop::new(),
             context: None,
-            default_sink_info: None,
+            default_sink_info: Mutex::new(None),
             context_name: name,
-            input_collection_changed_callback: None,
-            input_collection_changed_user_ptr: ptr::null_mut(),
-            output_collection_changed_callback: None,
-            output_collection_changed_user_ptr: ptr::null_mut(),
+            input_collection_changed: Mutex::default(),
+            output_collection_changed: Mutex::default(),
             default_sink_name: None,
             default_source_name: None,
-            error: true,
+            error: AtomicBool::new(true),
             version_0_9_8: false,
             version_2_0_0: false,
-            devids: RefCell::new(Intern::new()),
+            devids: Intern::new(),
         }))
     }
 
@@ -123,7 +133,7 @@ impl PulseContext {
                     log_cstr(info.driver),
                     info.latency
                 );
-                ctx.default_sink_info = Some(DefaultInfo {
+                *ctx.default_sink_info.lock().unwrap() = Some(DefaultInfo {
                     sample_spec: info.sample_spec,
                     channel_map: info.channel_map,
                 });
@@ -151,22 +161,12 @@ impl PulseContext {
             ctx.default_sink_name = new_sink_name;
             ctx.default_source_name = new_source_name;
 
-            if sink_changed && ctx.output_collection_changed_callback.is_some() {
-                unsafe {
-                    ctx.output_collection_changed_callback.unwrap()(
-                        ctx as *mut _ as *mut _,
-                        ctx.output_collection_changed_user_ptr,
-                    );
-                }
+            if sink_changed {
+                ctx.notify_collection_changed(&ctx.output_collection_changed);
             }
 
-            if source_changed && ctx.input_collection_changed_callback.is_some() {
-                unsafe {
-                    ctx.input_collection_changed_callback.unwrap()(
-                        ctx as *mut _ as *mut _,
-                        ctx.input_collection_changed_user_ptr,
-                    );
-                }
+            if source_changed {
+                ctx.notify_collection_changed(&ctx.input_collection_changed);
             }
 
             // Fire-and-forget: detach to release our ref without canceling.
@@ -194,14 +194,20 @@ impl PulseContext {
         let name = name.map(|s| s.to_owned());
         let mut ctx = PulseContext::_new(name)?;
 
+        let version_str = unsafe { CStr::from_ptr(pulse::library_version()) };
+        if let Ok(version) = semver::Version::parse(&version_str.to_string_lossy()) {
+            ctx.version_0_9_8 =
+                version >= semver::Version::parse("0.9.8").expect("Failed to parse version");
+            ctx.version_2_0_0 =
+                version >= semver::Version::parse("2.0.0").expect("Failed to parse version");
+        }
+
         if ctx.mainloop.start().is_err() {
-            ctx.destroy();
             cubeb_log!("Error: couldn't start pulse's mainloop");
             return Err(Error::Error);
         }
 
         if ctx.context_init().is_err() {
-            ctx.destroy();
             cubeb_log!("Error: couldn't init pulse's context");
             return Err(Error::Error);
         }
@@ -214,7 +220,7 @@ impl PulseContext {
             let _mainloop_lock = ctx.mainloop.lock_guard();
             if let Some(ref context) = ctx.context {
                 if let Ok(o) = context.get_server_info(PulseContext::server_info_cb, user_data) {
-                    ctx.operation_wait(None, &o);
+                    ctx.operation_wait(|| context.get_state().is_good(), &o);
                 }
             }
         }
@@ -226,19 +232,6 @@ impl PulseContext {
 
         // Return the result.
         Ok(ctx)
-    }
-
-    pub fn destroy(&mut self) {
-        self.context_destroy();
-
-        assert!(
-            self.input_collection_changed_callback.is_none()
-                && self.output_collection_changed_callback.is_none()
-        );
-
-        if !self.mainloop.is_null() {
-            self.mainloop.stop();
-        }
     }
 
     fn subscribe_notifications(&mut self, mask: pulse::SubscriptionMask) -> Result<()> {
@@ -272,20 +265,10 @@ impl PulseContext {
                     }
 
                     if f == pulse::SubscriptionEventFacility::Source {
-                        unsafe {
-                            ctx.input_collection_changed_callback.unwrap()(
-                                ctx as *mut _ as *mut _,
-                                ctx.input_collection_changed_user_ptr,
-                            );
-                        }
+                        ctx.notify_collection_changed(&ctx.input_collection_changed);
                     }
                     if f == pulse::SubscriptionEventFacility::Sink {
-                        unsafe {
-                            ctx.output_collection_changed_callback.unwrap()(
-                                ctx as *mut _ as *mut _,
-                                ctx.output_collection_changed_user_ptr,
-                            );
-                        }
+                        ctx.notify_collection_changed(&ctx.output_collection_changed);
                     }
                 }
             } else if (f == pulse::SubscriptionEventFacility::Server)
@@ -307,11 +290,11 @@ impl PulseContext {
         }
 
         fn success(_: &pulse::Context, success: i32, user_data: *mut c_void) {
-            let ctx = unsafe { &*(user_data as *mut PulseContext) };
+            let mainloop = unsafe { &*(user_data as *const pulse::ThreadedMainloop) };
             if success != 1 {
                 cubeb_log!("subscribe_success ignored failure: {}", success);
             }
-            ctx.mainloop.signal();
+            mainloop.signal();
         }
 
         let user_data: *mut c_void = self as *const _ as *mut _;
@@ -320,8 +303,8 @@ impl PulseContext {
 
             context.set_subscribe_callback(update_collection, user_data);
 
-            if let Ok(o) = context.subscribe(mask, success, self as *const _ as *mut _) {
-                self.operation_wait(None, &o);
+            if let Ok(o) = context.subscribe(mask, success, &self.mainloop as *const _ as *mut _) {
+                self.operation_wait(|| context.get_state().is_good(), &o);
             } else {
                 cubeb_log!("Error: context subscribe failed");
                 return Err(Error::Error);
@@ -346,7 +329,7 @@ impl ContextOps for PulseContext {
     }
 
     fn max_channel_count(&mut self) -> Result<u32> {
-        match self.default_sink_info {
+        match *self.default_sink_info.lock().unwrap() {
             Some(ref info) => Ok(u32::from(info.channel_map.channels)),
             None => {
                 cubeb_log!("Error: couldn't get the max channel count");
@@ -361,7 +344,7 @@ impl ContextOps for PulseContext {
     }
 
     fn preferred_sample_rate(&mut self) -> Result<u32> {
-        match self.default_sink_info {
+        match *self.default_sink_info.lock().unwrap() {
             Some(ref info) => Ok(info.sample_spec.rate),
             None => {
                 cubeb_log!("Error: Couldn't get the preferred sample rate");
@@ -375,65 +358,39 @@ impl ContextOps for PulseContext {
     }
 
     fn enumerate_devices(&mut self, devtype: DeviceType) -> Result<Box<[DeviceInfo]>> {
+        // SinkInfo and SourceInfo share these fields but no common type.
+        macro_rules! pulse_device {
+            ($ctx:expr, $info:expr, $device_type:expr) => {{
+                let info = $info;
+                let proplist = info.proplist();
+                PulseDevice {
+                    device_type: $device_type,
+                    name: unsafe { CStr::from_ptr(info.name) }.to_owned(),
+                    description: unsafe { CStr::from_ptr(info.description) }.to_owned(),
+                    group_id: proplist.gets("sysfs.path").map(CStr::to_owned),
+                    vendor_name: proplist.gets("device.vendor.name").map(CStr::to_owned),
+                    state: $ctx.state_from_port(info.active_port),
+                    sample_spec: info.sample_spec,
+                    max_channels: u32::from(info.channel_map.channels),
+                }
+            }};
+        }
+
         fn add_output_device(
             _: &pulse::Context,
             i: *const pulse::SinkInfo,
             eol: i32,
             user_data: *mut c_void,
         ) {
-            let list_data = unsafe { &mut *(user_data as *mut PulseDevListData) };
-            let ctx = list_data.context;
-
+            let data = unsafe { &*(user_data as *const PulseDevListData) };
             if eol != 0 {
-                ctx.mainloop.signal();
+                data.context.mainloop.signal();
                 return;
             }
 
             debug_assert!(!i.is_null());
-            debug_assert!(!user_data.is_null());
-
-            let info = unsafe { &*i };
-
-            let group_id = match info.proplist().gets("sysfs.path") {
-                Some(p) => p.to_owned().into_raw(),
-                _ => ptr::null_mut(),
-            };
-
-            let vendor_name = match info.proplist().gets("device.vendor.name") {
-                Some(p) => p.to_owned().into_raw(),
-                _ => ptr::null_mut(),
-            };
-
-            let info_name = unsafe { CStr::from_ptr(info.name) };
-            let info_description = unsafe { CStr::from_ptr(info.description) }.to_owned();
-
-            let preferred = if *info_name == *list_data.default_sink_name {
-                ffi::CUBEB_DEVICE_PREF_ALL
-            } else {
-                ffi::CUBEB_DEVICE_PREF_NONE
-            };
-
-            let device_id = ctx.devids.borrow_mut().add(info_name);
-            let friendly_name = info_description.into_raw();
-            let devinfo = ffi::cubeb_device_info {
-                device_id,
-                devid: device_id as ffi::cubeb_devid,
-                friendly_name,
-                group_id,
-                vendor_name,
-                device_type: ffi::CUBEB_DEVICE_TYPE_OUTPUT,
-                state: ctx.state_from_port(info.active_port),
-                preferred,
-                format: ffi::CUBEB_DEVICE_FMT_ALL,
-                default_format: pulse_format_to_cubeb_format(info.sample_spec.format),
-                max_channels: u32::from(info.channel_map.channels),
-                min_rate: 1,
-                max_rate: PA_RATE_MAX,
-                default_rate: info.sample_spec.rate,
-                latency_lo: 0,
-                latency_hi: 0,
-            };
-            list_data.devinfo.push(devinfo.into());
+            let device = pulse_device!(data.context, unsafe { &*i }, ffi::CUBEB_DEVICE_TYPE_OUTPUT);
+            data.list.lock().unwrap().devices.push(device);
         }
 
         fn add_input_device(
@@ -442,60 +399,15 @@ impl ContextOps for PulseContext {
             eol: i32,
             user_data: *mut c_void,
         ) {
-            let list_data = unsafe { &mut *(user_data as *mut PulseDevListData) };
-            let ctx = list_data.context;
-
+            let data = unsafe { &*(user_data as *const PulseDevListData) };
             if eol != 0 {
-                ctx.mainloop.signal();
+                data.context.mainloop.signal();
                 return;
             }
 
-            debug_assert!(!user_data.is_null());
             debug_assert!(!i.is_null());
-
-            let info = unsafe { &*i };
-
-            let group_id = match info.proplist().gets("sysfs.path") {
-                Some(p) => p.to_owned().into_raw(),
-                _ => ptr::null_mut(),
-            };
-
-            let vendor_name = match info.proplist().gets("device.vendor.name") {
-                Some(p) => p.to_owned().into_raw(),
-                _ => ptr::null_mut(),
-            };
-
-            let info_name = unsafe { CStr::from_ptr(info.name) };
-            let info_description = unsafe { CStr::from_ptr(info.description) }.to_owned();
-
-            let preferred = if *info_name == *list_data.default_source_name {
-                ffi::CUBEB_DEVICE_PREF_ALL
-            } else {
-                ffi::CUBEB_DEVICE_PREF_NONE
-            };
-
-            let device_id = ctx.devids.borrow_mut().add(info_name);
-            let friendly_name = info_description.into_raw();
-            let devinfo = ffi::cubeb_device_info {
-                device_id,
-                devid: device_id as ffi::cubeb_devid,
-                friendly_name,
-                group_id,
-                vendor_name,
-                device_type: ffi::CUBEB_DEVICE_TYPE_INPUT,
-                state: ctx.state_from_port(info.active_port),
-                preferred,
-                format: ffi::CUBEB_DEVICE_FMT_ALL,
-                default_format: pulse_format_to_cubeb_format(info.sample_spec.format),
-                max_channels: u32::from(info.channel_map.channels),
-                min_rate: 1,
-                max_rate: PA_RATE_MAX,
-                default_rate: info.sample_spec.rate,
-                latency_lo: 0,
-                latency_hi: 0,
-            };
-
-            list_data.devinfo.push(devinfo.into());
+            let device = pulse_device!(data.context, unsafe { &*i }, ffi::CUBEB_DEVICE_TYPE_INPUT);
+            data.list.lock().unwrap().devices.push(device);
         }
 
         fn default_device_names(
@@ -503,49 +415,96 @@ impl ContextOps for PulseContext {
             info: Option<&pulse::ServerInfo>,
             user_data: *mut c_void,
         ) {
-            let list_data = unsafe { &mut *(user_data as *mut PulseDevListData) };
-
+            let data = unsafe { &*(user_data as *const PulseDevListData) };
             if let Some(info) = info {
-                list_data.default_sink_name = super::try_cstr_from(info.default_sink_name)
+                let mut list = data.list.lock().unwrap();
+                list.default_sink_name = super::try_cstr_from(info.default_sink_name)
                     .map(|s| s.to_owned())
                     .unwrap_or_default();
-                list_data.default_source_name = super::try_cstr_from(info.default_source_name)
+                list.default_source_name = super::try_cstr_from(info.default_source_name)
                     .map(|s| s.to_owned())
                     .unwrap_or_default();
             }
 
-            list_data.context.mainloop.signal();
+            data.context.mainloop.signal();
         }
 
-        let mut user_data = PulseDevListData::new(self);
+        let data = PulseDevListData {
+            context: self,
+            list: Mutex::default(),
+        };
+        let user_data = &data as *const PulseDevListData as *mut c_void;
 
         if let Some(ref context) = self.context {
             let _mainloop_lock = self.mainloop.lock_guard();
+            let context_is_good = || context.get_state().is_good();
 
-            if let Ok(o) =
-                context.get_server_info(default_device_names, &mut user_data as *mut _ as *mut _)
-            {
-                self.operation_wait(None, &o);
+            // For each operation below, `data` outlives it: either it
+            // completes in operation_wait, or dropping it cancels it.
+            if let Ok(o) = context.get_server_info(default_device_names, user_data) {
+                self.operation_wait(context_is_good, &o);
             }
 
             if devtype.contains(DeviceType::OUTPUT) {
-                if let Ok(o) = context
-                    .get_sink_info_list(add_output_device, &mut user_data as *mut _ as *mut _)
-                {
-                    self.operation_wait(None, &o);
+                if let Ok(o) = context.get_sink_info_list(add_output_device, user_data) {
+                    self.operation_wait(context_is_good, &o);
                 }
             }
 
             if devtype.contains(DeviceType::INPUT) {
-                if let Ok(o) = context
-                    .get_source_info_list(add_input_device, &mut user_data as *mut _ as *mut _)
-                {
-                    self.operation_wait(None, &o);
+                if let Ok(o) = context.get_source_info_list(add_input_device, user_data) {
+                    self.operation_wait(context_is_good, &o);
                 }
             }
         }
 
-        Ok(user_data.devinfo.into_boxed_slice())
+        let DevList {
+            default_sink_name,
+            default_source_name,
+            devices,
+        } = data.list.into_inner().unwrap();
+
+        let devinfo: Vec<DeviceInfo> = devices
+            .into_iter()
+            .map(|dev| {
+                let default_name = if dev.device_type == ffi::CUBEB_DEVICE_TYPE_OUTPUT {
+                    &default_sink_name
+                } else {
+                    &default_source_name
+                };
+                let preferred = if dev.name == *default_name {
+                    ffi::CUBEB_DEVICE_PREF_ALL
+                } else {
+                    ffi::CUBEB_DEVICE_PREF_NONE
+                };
+                let device_id = self.devids.add(&dev.name);
+                ffi::cubeb_device_info {
+                    device_id,
+                    devid: device_id as ffi::cubeb_devid,
+                    friendly_name: dev.description.into_raw(),
+                    group_id: dev
+                        .group_id
+                        .map_or(ptr::null(), |s| s.into_raw().cast_const()),
+                    vendor_name: dev
+                        .vendor_name
+                        .map_or(ptr::null(), |s| s.into_raw().cast_const()),
+                    device_type: dev.device_type,
+                    state: dev.state,
+                    preferred,
+                    format: ffi::CUBEB_DEVICE_FMT_ALL,
+                    default_format: pulse_format_to_cubeb_format(dev.sample_spec.format),
+                    max_channels: dev.max_channels,
+                    min_rate: 1,
+                    max_rate: PA_RATE_MAX,
+                    default_rate: dev.sample_spec.rate,
+                    latency_lo: 0,
+                    latency_hi: 0,
+                }
+                .into()
+            })
+            .collect();
+
+        Ok(devinfo.into_boxed_slice())
     }
 
     fn device_collection_destroy(&mut self, collection: Box<[DeviceInfo]>) -> Result<()> {
@@ -577,7 +536,7 @@ impl ContextOps for PulseContext {
         state_callback: ffi::cubeb_state_callback,
         user_ptr: *mut c_void,
     ) -> Result<Stream> {
-        if self.error {
+        if self.error.load(Ordering::Relaxed) {
             self.context_init()?;
         }
 
@@ -602,25 +561,37 @@ impl ContextOps for PulseContext {
         cb: ffi::cubeb_device_collection_changed_callback,
         user_ptr: *mut c_void,
     ) -> Result<()> {
-        let old_input_cb = self.input_collection_changed_callback;
-        let old_input_ptr = self.input_collection_changed_user_ptr;
-        let old_output_cb = self.output_collection_changed_callback;
-        let old_output_ptr = self.output_collection_changed_user_ptr;
+        let new = CollectionChanged {
+            callback: cb,
+            user_ptr,
+        };
+        let old_input = *self.input_collection_changed.lock().unwrap();
+        let old_output = *self.output_collection_changed.lock().unwrap();
 
         if devtype.contains(DeviceType::INPUT) {
-            self.input_collection_changed_callback = cb;
-            self.input_collection_changed_user_ptr = user_ptr;
+            *self.input_collection_changed.lock().unwrap() = new;
         }
         if devtype.contains(DeviceType::OUTPUT) {
-            self.output_collection_changed_callback = cb;
-            self.output_collection_changed_user_ptr = user_ptr;
+            *self.output_collection_changed.lock().unwrap() = new;
         }
 
         let mut mask = pulse::SubscriptionMask::empty();
-        if self.input_collection_changed_callback.is_some() {
+        if self
+            .input_collection_changed
+            .lock()
+            .unwrap()
+            .callback
+            .is_some()
+        {
             mask |= pulse::SubscriptionMask::SOURCE;
         }
-        if self.output_collection_changed_callback.is_some() {
+        if self
+            .output_collection_changed
+            .lock()
+            .unwrap()
+            .callback
+            .is_some()
+        {
             mask |= pulse::SubscriptionMask::SINK;
         }
         /* Default device changed, this is always registered in order to update the
@@ -628,14 +599,8 @@ impl ContextOps for PulseContext {
         mask |= pulse::SubscriptionMask::SERVER;
 
         if let Err(e) = self.subscribe_notifications(mask) {
-            if devtype.contains(DeviceType::INPUT) {
-                self.input_collection_changed_callback = old_input_cb;
-                self.input_collection_changed_user_ptr = old_input_ptr;
-            }
-            if devtype.contains(DeviceType::OUTPUT) {
-                self.output_collection_changed_callback = old_output_cb;
-                self.output_collection_changed_user_ptr = old_output_ptr;
-            }
+            *self.input_collection_changed.lock().unwrap() = old_input;
+            *self.output_collection_changed.lock().unwrap() = old_output;
             return Err(e);
         }
 
@@ -645,7 +610,25 @@ impl ContextOps for PulseContext {
 
 impl Drop for PulseContext {
     fn drop(&mut self) {
-        self.destroy();
+        self.context_destroy();
+
+        assert!(
+            self.input_collection_changed
+                .lock()
+                .unwrap()
+                .callback
+                .is_none()
+                && self
+                    .output_collection_changed
+                    .lock()
+                    .unwrap()
+                    .callback
+                    .is_none()
+        );
+
+        if !self.mainloop.is_null() {
+            self.mainloop.stop();
+        }
     }
 }
 
@@ -653,15 +636,15 @@ impl PulseContext {
     /* Initialize PulseAudio Context */
     fn context_init(&mut self) -> Result<()> {
         fn error_state(c: &pulse::Context, u: *mut c_void) {
-            let ctx = unsafe { &mut *(u as *mut PulseContext) };
+            let ctx = unsafe { &*(u as *const PulseContext) };
             if !c.get_state().is_good() {
-                ctx.error = true;
+                ctx.error.store(true, Ordering::Relaxed);
             }
             ctx.mainloop.signal();
         }
 
         if self.context.is_some() {
-            debug_assert!(self.error);
+            debug_assert!(self.error.load(Ordering::Relaxed));
             self.context_destroy();
         }
 
@@ -696,55 +679,35 @@ impl PulseContext {
             return Err(Error::Error);
         }
 
-        let version_str = unsafe { CStr::from_ptr(pulse::library_version()) };
-        if let Ok(version) = semver::Version::parse(&version_str.to_string_lossy()) {
-            self.version_0_9_8 =
-                version >= semver::Version::parse("0.9.8").expect("Failed to parse version");
-            self.version_2_0_0 =
-                version >= semver::Version::parse("2.0.0").expect("Failed to parse version");
-        }
-
-        self.error = false;
+        self.error.store(false, Ordering::Relaxed);
 
         Ok(())
     }
 
     fn context_destroy(&mut self) {
         fn drain_complete(_: &pulse::Context, u: *mut c_void) {
-            let ctx = unsafe { &*(u as *mut PulseContext) };
-            ctx.mainloop.signal();
+            let mainloop = unsafe { &*(u as *const pulse::ThreadedMainloop) };
+            mainloop.signal();
         }
 
-        let context_ptr: *mut c_void = self as *mut _ as *mut _;
         let _mainloop_lock = self.mainloop.lock_guard();
-        if let Some(ref context) = self.context {
-            if let Ok(o) = context.drain(drain_complete, context_ptr) {
-                self.operation_wait(None, &o);
-            }
-        }
         if let Some(ctx) = self.context.take() {
+            if let Ok(o) = ctx.drain(drain_complete, &self.mainloop as *const _ as *mut _) {
+                self.operation_wait(|| ctx.get_state().is_good(), &o);
+            }
             ctx.clear_state_callback();
+            ctx.clear_subscribe_callback();
             ctx.disconnect();
             ctx.unref();
         }
     }
 
-    pub fn operation_wait<'a, S>(&self, s: S, o: &pulse::Operation) -> bool
-    where
-        S: Into<Option<&'a pulse::Stream>>,
-    {
-        let stream = s.into();
+    /// Wait, with the mainloop lock held, until `o` completes or `is_good`
+    /// reports that the object it runs on has failed.
+    pub fn operation_wait(&self, is_good: impl Fn() -> bool, o: &pulse::Operation) -> bool {
         while o.get_state() == PA_OPERATION_RUNNING {
-            if let Some(ref context) = self.context {
-                if !context.get_state().is_good() {
-                    return false;
-                }
-            }
-
-            if let Some(stm) = stream {
-                if !stm.get_state().is_good() {
-                    return false;
-                }
+            if !is_good() {
+                return false;
             }
             self.mainloop.wait();
         }
@@ -769,6 +732,14 @@ impl PulseContext {
         true
     }
 
+    fn notify_collection_changed(&self, which: &Mutex<CollectionChanged>) {
+        // Copy out so the callback can re-register without deadlocking.
+        let CollectionChanged { callback, user_ptr } = *which.lock().unwrap();
+        if let Some(callback) = callback {
+            unsafe { callback(self as *const Self as *mut ffi::cubeb, user_ptr) };
+        }
+    }
+
     fn state_from_port(&self, i: *const pa_port_info) -> ffi::cubeb_device_state {
         if !i.is_null() {
             let info = unsafe { *i };
@@ -783,25 +754,27 @@ impl PulseContext {
     }
 }
 
-struct PulseDevListData<'a> {
-    default_sink_name: CString,
-    default_source_name: CString,
-    devinfo: Vec<DeviceInfo>,
-    context: &'a PulseContext,
+struct PulseDevice {
+    device_type: ffi::cubeb_device_type,
+    name: CString,
+    description: CString,
+    group_id: Option<CString>,
+    vendor_name: Option<CString>,
+    state: ffi::cubeb_device_state,
+    sample_spec: pulse::SampleSpec,
+    max_channels: u32,
 }
 
-impl<'a> PulseDevListData<'a> {
-    pub fn new<'b>(context: &'b PulseContext) -> Self
-    where
-        'b: 'a,
-    {
-        PulseDevListData {
-            default_sink_name: CString::default(),
-            default_source_name: CString::default(),
-            devinfo: Vec::new(),
-            context,
-        }
-    }
+#[derive(Default)]
+struct DevList {
+    default_sink_name: CString,
+    default_source_name: CString,
+    devices: Vec<PulseDevice>,
+}
+
+struct PulseDevListData<'a> {
+    context: &'a PulseContext,
+    list: Mutex<DevList>,
 }
 
 fn pulse_format_to_cubeb_format(format: pa_sample_format_t) -> ffi::cubeb_device_fmt {

@@ -17,7 +17,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_long, c_void};
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use self::LinearInputBuffer::*;
 use self::RingBufferConsumer::*;
@@ -270,7 +270,7 @@ pub struct PulseStream<'ctx> {
     user_ptr: *mut c_void,
     output_stream: Option<pulse::Stream>,
     input_stream: Option<pulse::Stream>,
-    input_creation_denied: bool,
+    input_creation_denied: AtomicBool,
     data_callback: ffi::cubeb_data_callback,
     state_callback: ffi::cubeb_state_callback,
     output_preroll_event: AtomicPtr<pa_defer_event>,
@@ -279,9 +279,10 @@ pub struct PulseStream<'ctx> {
     input_sample_spec: pulse::SampleSpec,
     // output frames count excluding pre-buffering
     output_frame_count: AtomicUsize,
-    shutdown: bool,
-    volume: f32,
-    state: ffi::cubeb_state,
+    shutdown: AtomicBool,
+    // f32 bits.
+    volume: AtomicU32,
+    state: AtomicU32,
     input_buffer_manager: Option<BufferManager>,
 }
 
@@ -332,7 +333,7 @@ impl<'ctx> PulseStream<'ctx> {
                 if let Some(context) = s.get_context() {
                     if context.get_state().is_good() && context.errno() == pulse_ffi::PA_ERR_ACCESS
                     {
-                        stm.input_creation_denied = true;
+                        stm.input_creation_denied.store(true, Ordering::Relaxed);
                     }
                 }
             }
@@ -355,7 +356,7 @@ impl<'ctx> PulseStream<'ctx> {
 
             cubeb_alogv!("Input callback buffer size {}", nbytes);
             let stm = unsafe { &mut *(u as *mut PulseStream) };
-            if stm.shutdown {
+            if stm.shutdown.load(Ordering::Relaxed) {
                 return;
             }
 
@@ -388,7 +389,7 @@ impl<'ctx> PulseStream<'ctx> {
 
                         if got < 0 || got as usize != read_frames {
                             let _ = s.cancel_write();
-                            stm.shutdown = true;
+                            stm.shutdown.store(true, Ordering::Relaxed);
                             if got < 0 {
                                 unsafe {
                                     stm.state_callback.unwrap()(
@@ -407,7 +408,7 @@ impl<'ctx> PulseStream<'ctx> {
                     let _ = s.drop();
                 }
 
-                if stm.shutdown {
+                if stm.shutdown.load(Ordering::Relaxed) {
                     return;
                 }
             }
@@ -416,7 +417,9 @@ impl<'ctx> PulseStream<'ctx> {
         fn write_data(_: &pulse::Stream, nbytes: usize, u: *mut c_void) {
             cubeb_alogv!("Output callback to be written buffer size {}", nbytes);
             let stm = unsafe { &mut *(u as *mut PulseStream) };
-            if stm.shutdown || stm.state != ffi::CUBEB_STATE_STARTED {
+            if stm.shutdown.load(Ordering::Relaxed)
+                || stm.state.load(Ordering::Relaxed) != ffi::CUBEB_STATE_STARTED
+            {
                 return;
             }
 
@@ -452,7 +455,7 @@ impl<'ctx> PulseStream<'ctx> {
             context,
             output_stream: None,
             input_stream: None,
-            input_creation_denied: false,
+            input_creation_denied: AtomicBool::new(false),
             data_callback,
             state_callback,
             user_ptr,
@@ -461,9 +464,9 @@ impl<'ctx> PulseStream<'ctx> {
             output_sample_spec: pulse::SampleSpec::default(),
             input_sample_spec: pulse::SampleSpec::default(),
             output_frame_count: AtomicUsize::new(0),
-            shutdown: false,
-            volume: PULSE_NO_GAIN,
-            state: ffi::CUBEB_STATE_ERROR,
+            shutdown: AtomicBool::new(false),
+            volume: AtomicU32::new(PULSE_NO_GAIN.to_bits()),
+            state: AtomicU32::new(ffi::CUBEB_STATE_ERROR),
             input_buffer_manager: None,
         });
 
@@ -481,7 +484,7 @@ impl<'ctx> PulseStream<'ctx> {
         });
 
         if let Some(ref context) = stm.context.context {
-            let mut mainloop_lock = Some(stm.context.mainloop.lock_guard());
+            let _mainloop_lock = stm.context.mainloop.lock_guard();
 
             // Setup output stream
             if let Some(stream_params) = output_stream_params {
@@ -522,19 +525,15 @@ impl<'ctx> PulseStream<'ctx> {
                         let connect_result =
                             s.connect_playback(device_name, &battr, stream_flags, None, None);
                         // Set output_stream before checking connect_result so
-                        // destroy() can clean up the stream on error.
+                        // Drop can clean up the stream on error.
                         stm.output_stream = Some(s);
                         if let Err(e) = connect_result {
                             cubeb_log!("Output stream connect error: {}", e);
-                            drop(mainloop_lock.take());
-                            stm.destroy();
                             return Err(Error::Error);
                         }
                     }
                     Err(e) => {
                         cubeb_log!("Output stream initialization error");
-                        drop(mainloop_lock.take());
-                        stm.destroy();
                         return Err(e);
                     }
                 }
@@ -572,19 +571,15 @@ impl<'ctx> PulseStream<'ctx> {
                         }
                         let connect_result = s.connect_record(device_name, &battr, stream_flags);
                         // Set input_stream before checking connect_result so
-                        // destroy() can clean up the stream on error.
+                        // Drop can clean up the stream on error.
                         stm.input_stream = Some(s);
                         if let Err(e) = connect_result {
                             cubeb_log!("Input stream connect error: {}", e);
-                            drop(mainloop_lock.take());
-                            stm.destroy();
                             return Err(Error::Error);
                         }
                     }
                     Err(e) => {
                         cubeb_log!("Input stream initialization error");
-                        drop(mainloop_lock.take());
-                        stm.destroy();
                         return Err(e);
                     }
                 }
@@ -610,13 +605,11 @@ impl<'ctx> PulseStream<'ctx> {
             };
 
             if !r {
-                let error = if stm.input_creation_denied {
+                let error = if stm.input_creation_denied.load(Ordering::Relaxed) {
                     Error::PermissionDenied
                 } else {
                     Error::Error
                 };
-                drop(mainloop_lock.take());
-                stm.destroy();
                 cubeb_log!("Error while waiting for the stream to be ready");
                 return Err(error);
             }
@@ -653,11 +646,13 @@ impl<'ctx> PulseStream<'ctx> {
 
         Ok(stm)
     }
+}
 
-    fn destroy(&mut self) {
+impl Drop for PulseStream<'_> {
+    fn drop(&mut self) {
         {
             let _mainloop_lock = self.context.mainloop.lock_guard();
-            self.shutdown = true;
+            self.shutdown.store(true, Ordering::Relaxed);
             self.cancel_output_preroll();
         }
 
@@ -685,12 +680,6 @@ impl<'ctx> PulseStream<'ctx> {
     }
 }
 
-impl Drop for PulseStream<'_> {
-    fn drop(&mut self) {
-        self.destroy();
-    }
-}
-
 impl StreamOps for PulseStream<'_> {
     fn start(&mut self) -> Result<()> {
         fn output_preroll(a: &pulse::MainloopApi, e: *mut pa_defer_event, u: *mut c_void) {
@@ -700,7 +689,7 @@ impl StreamOps for PulseStream<'_> {
                 .swap(ptr::null_mut(), Ordering::AcqRel);
             debug_assert_eq!(output_preroll_event, e);
 
-            if !stm.shutdown {
+            if !stm.shutdown.load(Ordering::Relaxed) {
                 let size = stm
                     .output_stream
                     .as_ref()
@@ -718,7 +707,7 @@ impl StreamOps for PulseStream<'_> {
             cubeb_log!("Rejecting start() on a draining stream");
             return Err(Error::Error);
         }
-        self.shutdown = false;
+        self.shutdown.store(false, Ordering::Relaxed);
         self.cork(CorkState::uncork() | CorkState::notify());
 
         if self.output_stream.is_some() {
@@ -748,7 +737,7 @@ impl StreamOps for PulseStream<'_> {
     fn stop(&mut self) -> Result<()> {
         {
             let _mainloop_lock = self.context.mainloop.lock_guard();
-            self.shutdown = true;
+            self.shutdown.store(true, Ordering::Relaxed);
             if self.cancel_output_preroll() {
                 cubeb_log!("Stream stop: cancelling output preroll");
             }
@@ -845,7 +834,7 @@ impl StreamOps for PulseStream<'_> {
             Some(_) => {
                 if self.context.context.is_some() {
                     let _mainloop_lock = self.context.mainloop.lock_guard();
-                    self.volume = volume;
+                    self.volume.store(volume.to_bits(), Ordering::Relaxed);
                     Ok(())
                 } else {
                     cubeb_log!("Error: set_volume: no context?");
@@ -863,8 +852,13 @@ impl StreamOps for PulseStream<'_> {
             }
             Some(ref stm) => {
                 let _mainloop_lock = self.context.mainloop.lock_guard();
-                if let Ok(o) = stm.set_name(name, stream_success, self as *const _ as *mut _) {
-                    self.context.operation_wait(stm, &o);
+                if let Ok(o) = stm.set_name(
+                    name,
+                    stream_success,
+                    &self.context.mainloop as *const _ as *mut _,
+                ) {
+                    self.context
+                        .operation_wait(|| stm.get_state().is_good(), &o);
                 }
                 Ok(())
             }
@@ -1023,9 +1017,10 @@ impl PulseStream<'_> {
             if let Ok(o) = stm.cork(
                 state.is_cork() as i32,
                 stream_success,
-                self as *const _ as *mut _,
+                &self.context.mainloop as *const _ as *mut _,
             ) {
-                self.context.operation_wait(stream, &o);
+                self.context
+                    .operation_wait(|| stm.get_state().is_good(), &o);
             }
         }
     }
@@ -1050,8 +1045,12 @@ impl PulseStream<'_> {
         let mut r = false;
 
         if let Some(ref stm) = self.output_stream {
-            if let Ok(o) = stm.update_timing_info(stream_success, self as *const _ as *mut _) {
-                r = self.context.operation_wait(stm, &o);
+            if let Ok(o) =
+                stm.update_timing_info(stream_success, &self.context.mainloop as *const _ as *mut _)
+            {
+                r = self
+                    .context
+                    .operation_wait(|| stm.get_state().is_good(), &o);
             }
 
             if !r {
@@ -1060,8 +1059,12 @@ impl PulseStream<'_> {
         }
 
         if let Some(ref stm) = self.input_stream {
-            if let Ok(o) = stm.update_timing_info(stream_success, self as *const _ as *mut _) {
-                r = self.context.operation_wait(stm, &o);
+            if let Ok(o) =
+                stm.update_timing_info(stream_success, &self.context.mainloop as *const _ as *mut _)
+            {
+                r = self
+                    .context
+                    .operation_wait(|| stm.get_state().is_good(), &o);
             }
         }
 
@@ -1069,7 +1072,7 @@ impl PulseStream<'_> {
     }
 
     pub fn state_change_callback(&mut self, s: ffi::cubeb_state) {
-        self.state = s;
+        self.state.store(s, Ordering::Relaxed);
         unsafe {
             (self.state_callback.unwrap())(
                 self as *mut PulseStream as *mut ffi::cubeb_stream,
@@ -1080,48 +1083,27 @@ impl PulseStream<'_> {
     }
 
     fn wait_until_ready(&self) -> bool {
-        fn wait_until_io_stream_ready(stm: &pulse::Stream, ctx: &PulseContext) -> bool {
-            if ctx.mainloop.is_null() {
+        // A failing context fails its streams too, so their state is enough.
+        let wait_until_io_stream_ready = |stm: &pulse::Stream| loop {
+            let state = stm.get_state();
+            if !state.is_good() {
                 return false;
             }
-
-            let context = match ctx.context {
-                Some(ref c) => c,
-                None => return false,
-            };
-
-            loop {
-                let state = stm.get_state();
-                if !state.is_good() {
-                    return false;
-                }
-                if state == pulse::StreamState::Ready {
-                    break;
-                }
-                if !context.get_state().is_good() {
-                    return false;
-                }
-                ctx.mainloop.wait();
+            if state == pulse::StreamState::Ready {
+                return true;
             }
-
-            true
-        }
+            self.context.mainloop.wait();
+        };
 
         // Wait for capture first so a simultaneous playback failure does not
         // hide an explicit capture denial.
-        if let Some(ref stm) = self.input_stream {
-            if !wait_until_io_stream_ready(stm, self.context) {
-                return false;
-            }
-        }
-
-        if let Some(ref stm) = self.output_stream {
-            if !wait_until_io_stream_ready(stm, self.context) {
-                return false;
-            }
-        }
-
-        true
+        self.input_stream
+            .as_ref()
+            .is_none_or(wait_until_io_stream_ready)
+            && self
+                .output_stream
+                .as_ref()
+                .is_none_or(wait_until_io_stream_ready)
     }
 
     #[allow(clippy::cognitive_complexity)]
@@ -1177,7 +1159,7 @@ impl PulseStream<'_> {
                         };
                         if got < 0 {
                             let _ = stm.cancel_write();
-                            self.shutdown = true;
+                            self.shutdown.store(true, Ordering::Relaxed);
                             unsafe {
                                 self.state_callback.unwrap()(
                                     self as *const _ as *mut _,
@@ -1198,7 +1180,8 @@ impl PulseStream<'_> {
                             read_offset += (size / frame_size) * in_frame_size;
                         }
 
-                        if self.volume != PULSE_NO_GAIN {
+                        let volume = f32::from_bits(self.volume.load(Ordering::Relaxed));
+                        if volume != PULSE_NO_GAIN {
                             let samples = got as isize * self.output_sample_spec.channels as isize;
 
                             if self.output_sample_spec.format == PA_SAMPLE_S16BE
@@ -1207,14 +1190,13 @@ impl PulseStream<'_> {
                                 let b = buffer as *mut i16;
                                 for i in 0..samples {
                                     unsafe {
-                                        *b.offset(i) =
-                                            (f32::from(*b.offset(i)) * self.volume) as i16
+                                        *b.offset(i) = (f32::from(*b.offset(i)) * volume) as i16
                                     };
                                 }
                             } else {
                                 let b = buffer as *mut f32;
                                 for i in 0..samples {
-                                    unsafe { *b.offset(i) *= self.volume };
+                                    unsafe { *b.offset(i) *= volume };
                                 }
                             }
                         }
@@ -1288,7 +1270,7 @@ impl PulseStream<'_> {
                                     Ordering::Release,
                                 );
                             }
-                            self.shutdown = true;
+                            self.shutdown.store(true, Ordering::Relaxed);
                             return;
                         }
 
@@ -1304,11 +1286,11 @@ impl PulseStream<'_> {
 }
 
 fn stream_success(_: &pulse::Stream, success: i32, u: *mut c_void) {
-    let stm = unsafe { &*(u as *mut PulseStream) };
+    let mainloop = unsafe { &*(u as *const pulse::ThreadedMainloop) };
     if success != 1 {
         cubeb_log!("stream_success ignored failure: {}", success);
     }
-    stm.context.mainloop.signal();
+    mainloop.signal();
 }
 
 #[cfg(all(test, not(feature = "pulse-dlopen")))]
