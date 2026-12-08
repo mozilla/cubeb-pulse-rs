@@ -14,9 +14,8 @@ use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::ptr;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
 pub struct DefaultInfo {
@@ -30,20 +29,18 @@ fn log_cstr(s: *const c_char) -> Cow<'static, str> {
 
 pub const PULSE_OPS: Ops = capi_new!(PulseContext, PulseStream);
 
-/// The `cubeb` handle given to C. cubeb-backend turns every API call into a
-/// `&mut PulseContext`, so nothing PulseAudio callbacks or streams can reach
-/// lives here: that state is in `ContextShared`, which is only ever accessed
-/// through shared references.
+/// The `cubeb` handle given to C. cubeb-backend calls `ContextOps` on it from
+/// any thread; PulseAudio callbacks and streams only reach `ContextShared`.
 #[repr(C)]
 #[derive(Debug)]
 pub struct PulseContext {
-    _ops: *const Ops,
-    // Stored behind an `Rc` rather than inline or in a `Box` so that pointers
-    // to it, held by PulseAudio and by streams, aren't invalidated when
-    // cubeb-backend reborrows this handle mutably. It is never cloned.
-    pub(super) shared: Rc<ContextShared>,
-    pub(super) context: Option<pulse::Context>,
-    devids: Intern,
+    _ops: OpaquePtr<Ops>,
+    // A separate allocation, so that callbacks still running while the
+    // handle is dropped don't alias it. It is never cloned.
+    shared: Arc<ContextShared>,
+    // Lock before the mainloop.
+    context: Mutex<Option<pulse::Context>>,
+    devids: Mutex<Intern>,
     // Dropped last: freeing the mainloop in `shared` calls into libpulse.
     #[cfg(feature = "pulse-dlopen")]
     _libpulse: LibLoader,
@@ -108,6 +105,38 @@ impl ContextShared {
         }
 
         true
+    }
+
+    fn destroy_context(&self, context: &mut Option<pulse::Context>) {
+        fn drain_complete(_: &pulse::Context, mainloop: &pulse::ThreadedMainloop) {
+            mainloop.signal();
+        }
+
+        let _mainloop_lock = self.mainloop.lock_guard();
+        if let Some(ctx) = context.take() {
+            // SAFETY: the drain completes in operation_wait, or dropping it
+            // cancels it.
+            if let Ok(o) = unsafe { ctx.drain(drain_complete, &self.mainloop) } {
+                self.operation_wait(|| ctx.get_state().is_good(), &o);
+            }
+            ctx.clear_state_callback();
+            ctx.clear_subscribe_callback();
+            ctx.disconnect();
+            ctx.unref();
+        }
+    }
+
+    fn wait_until_context_ready(&self, context: &pulse::Context) -> bool {
+        loop {
+            let state = context.get_state();
+            if !state.is_good() {
+                return false;
+            }
+            if state == pulse::ContextState::Ready {
+                return true;
+            }
+            self.mainloop.wait();
+        }
     }
 
     fn notify_collection_changed(&self, which: &Mutex<CollectionChanged>) {
@@ -188,7 +217,7 @@ fn server_info_cb(context: &pulse::Context, info: Option<&pulse::ServerInfo>, ct
 
     // Fire-and-forget: detach to release our ref without canceling.
     // PulseAudio holds its own ref while the operation is in flight;
-    // context_destroy's drain ensures it completes before teardown.
+    // destroy_context's drain ensures it completes before teardown.
     match unsafe {
         context.get_sink_info_by_name(try_cstr_from(info.default_sink_name), sink_info_cb, ctx)
     } {
@@ -237,7 +266,7 @@ fn update_collection(
     {
         cubeb_log!("Server changed {}", index as i32);
         // Fire-and-forget: detach to release our ref without canceling.
-        // context_destroy's drain ensures it completes before teardown.
+        // destroy_context's drain ensures it completes before teardown.
         match unsafe { context.get_server_info(server_info_cb, ctx) } {
             Ok(o) => o.detach(),
             Err(e) => {
@@ -264,14 +293,14 @@ impl PulseContext {
         };
 
         let mut ctx = Box::<Self>::new_uninit();
-        let shared = Rc::new(ContextShared::new(OpaquePtr(ctx.as_mut_ptr().cast()), name));
+        let shared = Arc::new(ContextShared::new(OpaquePtr(ctx.as_mut_ptr().cast()), name));
         Ok(Box::write(
             ctx,
             PulseContext {
-                _ops: &PULSE_OPS,
+                _ops: OpaquePtr(ptr::from_ref(&PULSE_OPS).cast_mut()),
                 shared,
-                context: None,
-                devids: Intern::new(),
+                context: Mutex::new(None),
+                devids: Mutex::new(Intern::new()),
                 #[cfg(feature = "pulse-dlopen")]
                 _libpulse: libpulse,
             },
@@ -279,7 +308,7 @@ impl PulseContext {
     }
 
     fn new(name: Option<&CStr>) -> Result<Box<Self>> {
-        let mut ctx = PulseContext::_new(name.map(CStr::to_owned))?;
+        let ctx = PulseContext::_new(name.map(CStr::to_owned))?;
 
         if ctx.shared.mainloop.start().is_err() {
             cubeb_log!("Error: couldn't start pulse's mainloop");
@@ -296,9 +325,10 @@ impl PulseContext {
          * and signalling the mainloop to end the wait. */
         {
             let shared = &*ctx.shared;
+            let context = ctx.context.lock().unwrap();
             let _mainloop_lock = shared.mainloop.lock_guard();
-            if let Some(ref context) = ctx.context {
-                // SAFETY: context_destroy drains this operation and the
+            if let Some(ref context) = *context {
+                // SAFETY: destroy_context drains this operation and the
                 // follow-up query before `shared` is dropped.
                 if let Ok(o) = unsafe { context.get_server_info(server_info_cb, shared) } {
                     shared.operation_wait(|| context.get_state().is_good(), &o);
@@ -324,10 +354,11 @@ impl PulseContext {
         }
 
         let shared = &*self.shared;
-        if let Some(ref context) = self.context {
+        let context = self.context.lock().unwrap();
+        if let Some(ref context) = *context {
             let _mainloop_lock = shared.mainloop.lock_guard();
 
-            // SAFETY: context_destroy clears the subscribe callback before
+            // SAFETY: destroy_context clears the subscribe callback before
             // `shared` is dropped, and the subscribe operation is waited for
             // or cancelled before returning.
             unsafe { context.set_subscribe_callback(update_collection, shared) };
@@ -349,7 +380,7 @@ impl ContextOps for PulseContext {
         PulseContext::new(context_name)
     }
 
-    fn backend_id(&mut self) -> &'static CStr {
+    fn backend_id(&self) -> &'static CStr {
         // https://github.com/rust-lang/rust-clippy/issues/13531
         #[allow(clippy::manual_c_str_literals)]
         unsafe {
@@ -357,7 +388,7 @@ impl ContextOps for PulseContext {
         }
     }
 
-    fn max_channel_count(&mut self) -> Result<u32> {
+    fn max_channel_count(&self) -> Result<u32> {
         match *self.shared.default_sink_info.lock().unwrap() {
             Some(ref info) => Ok(u32::from(info.channel_map.channels)),
             None => {
@@ -367,12 +398,12 @@ impl ContextOps for PulseContext {
         }
     }
 
-    fn min_latency(&mut self, params: StreamParams) -> Result<u32> {
+    fn min_latency(&self, params: StreamParams) -> Result<u32> {
         // According to PulseAudio developers, this is a safe minimum.
         Ok(25 * params.rate() / 1000)
     }
 
-    fn preferred_sample_rate(&mut self) -> Result<u32> {
+    fn preferred_sample_rate(&self) -> Result<u32> {
         match *self.shared.default_sink_info.lock().unwrap() {
             Some(ref info) => Ok(info.sample_spec.rate),
             None => {
@@ -382,11 +413,11 @@ impl ContextOps for PulseContext {
         }
     }
 
-    fn supported_input_processing_params(&mut self) -> Result<InputProcessingParams> {
+    fn supported_input_processing_params(&self) -> Result<InputProcessingParams> {
         Ok(InputProcessingParams::NONE)
     }
 
-    fn enumerate_devices(&mut self, devtype: DeviceType) -> Result<Box<[DeviceInfo]>> {
+    fn enumerate_devices(&self, devtype: DeviceType) -> Result<Box<[DeviceInfo]>> {
         // SinkInfo and SourceInfo share these fields but no common type.
         macro_rules! pulse_device {
             ($ctx:expr, $info:expr, $device_type:expr) => {{
@@ -460,7 +491,8 @@ impl ContextOps for PulseContext {
             list: Mutex::default(),
         };
 
-        if let Some(ref context) = self.context {
+        let context = self.context.lock().unwrap();
+        if let Some(ref context) = *context {
             let shared = &*self.shared;
             let _mainloop_lock = shared.mainloop.lock_guard();
             let context_is_good = || context.get_state().is_good();
@@ -490,6 +522,7 @@ impl ContextOps for PulseContext {
             devices,
         } = data.list.into_inner().unwrap();
 
+        let mut devids = self.devids.lock().unwrap();
         let devinfo: Vec<DeviceInfo> = devices
             .into_iter()
             .map(|dev| {
@@ -503,7 +536,7 @@ impl ContextOps for PulseContext {
                 } else {
                     ffi::CUBEB_DEVICE_PREF_NONE
                 };
-                let device_id = self.devids.add(&dev.name);
+                let device_id = devids.add(&dev.name);
                 ffi::cubeb_device_info {
                     device_id,
                     devid: device_id as ffi::cubeb_devid,
@@ -533,7 +566,7 @@ impl ContextOps for PulseContext {
         Ok(devinfo.into_boxed_slice())
     }
 
-    fn device_collection_destroy(&mut self, collection: Box<[DeviceInfo]>) -> Result<()> {
+    fn device_collection_destroy(&self, collection: Box<[DeviceInfo]>) -> Result<()> {
         for dev in collection {
             let dev = ffi::cubeb_device_info::from(dev);
             if !dev.group_id.is_null() {
@@ -551,7 +584,7 @@ impl ContextOps for PulseContext {
 
     #[allow(clippy::too_many_arguments)]
     fn stream_init(
-        &mut self,
+        &self,
         stream_name: Option<&CStr>,
         input_device: DeviceId,
         input_stream_params: Option<&StreamParamsRef>,
@@ -566,8 +599,12 @@ impl ContextOps for PulseContext {
             self.context_init()?;
         }
 
+        let context = self.context.lock().unwrap();
         let stm = PulseStream::new(
-            self,
+            &self.shared,
+            context
+                .as_ref()
+                .expect("context_init initializes the context"),
             stream_name,
             input_device,
             input_stream_params,
@@ -582,7 +619,7 @@ impl ContextOps for PulseContext {
     }
 
     fn register_device_collection_changed(
-        &mut self,
+        &self,
         devtype: DeviceType,
         cb: ffi::cubeb_device_collection_changed_callback,
         user_ptr: *mut c_void,
@@ -637,7 +674,7 @@ impl ContextOps for PulseContext {
 
 impl Drop for PulseContext {
     fn drop(&mut self) {
-        self.context_destroy();
+        self.shared.destroy_context(self.context.get_mut().unwrap());
 
         let shared = &*self.shared;
         assert!(
@@ -663,7 +700,7 @@ impl Drop for PulseContext {
 
 impl PulseContext {
     /* Initialize PulseAudio Context */
-    fn context_init(&mut self) -> Result<()> {
+    fn context_init(&self) -> Result<()> {
         fn error_state(c: &pulse::Context, ctx: &ContextShared) {
             if !c.get_state().is_good() {
                 ctx.error.store(true, Ordering::Relaxed);
@@ -671,34 +708,35 @@ impl PulseContext {
             ctx.mainloop.signal();
         }
 
-        if self.context.is_some() {
+        let mut context = self.context.lock().unwrap();
+        if context.is_some() {
             debug_assert!(self.shared.error.load(Ordering::Relaxed));
-            self.context_destroy();
+            self.shared.destroy_context(&mut context);
         }
 
-        self.context = pulse::Context::new(
+        *context = pulse::Context::new(
             &self.shared.mainloop.get_api(),
             self.shared.context_name.as_deref(),
         );
 
-        let Some(ref context) = self.context else {
+        let Some(ref pa_context) = *context else {
             cubeb_log!("Error: couldn't create pulse's context");
             return Err(Error::Error);
         };
 
         let ready = {
             let _mainloop_lock = self.shared.mainloop.lock_guard();
-            // SAFETY: context_destroy clears the state callback before
+            // SAFETY: destroy_context clears the state callback before
             // `shared` is dropped.
-            unsafe { context.set_state_callback(error_state, Rc::as_ptr(&self.shared)) };
-            context
+            unsafe { pa_context.set_state_callback(error_state, Arc::as_ptr(&self.shared)) };
+            pa_context
                 .connect(None, pulse::ContextFlags::empty(), ptr::null())
                 .is_ok()
-                && self.wait_until_context_ready()
+                && self.shared.wait_until_context_ready(pa_context)
         };
 
         if !ready {
-            self.context_destroy();
+            self.shared.destroy_context(&mut context);
             cubeb_log!("Error: error while waiting for pulse's context to be ready");
             return Err(Error::Error);
         }
@@ -706,43 +744,6 @@ impl PulseContext {
         self.shared.error.store(false, Ordering::Relaxed);
 
         Ok(())
-    }
-
-    fn context_destroy(&mut self) {
-        fn drain_complete(_: &pulse::Context, mainloop: &pulse::ThreadedMainloop) {
-            mainloop.signal();
-        }
-
-        let shared = &*self.shared;
-        let _mainloop_lock = shared.mainloop.lock_guard();
-        if let Some(ctx) = self.context.take() {
-            // SAFETY: the drain completes in operation_wait, or dropping it
-            // cancels it.
-            if let Ok(o) = unsafe { ctx.drain(drain_complete, &shared.mainloop) } {
-                shared.operation_wait(|| ctx.get_state().is_good(), &o);
-            }
-            ctx.clear_state_callback();
-            ctx.clear_subscribe_callback();
-            ctx.disconnect();
-            ctx.unref();
-        }
-    }
-
-    fn wait_until_context_ready(&self) -> bool {
-        if let Some(ref context) = self.context {
-            loop {
-                let state = context.get_state();
-                if !state.is_good() {
-                    return false;
-                }
-                if state == pulse::ContextState::Ready {
-                    break;
-                }
-                self.shared.mainloop.wait();
-            }
-        }
-
-        true
     }
 }
 

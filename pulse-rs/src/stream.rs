@@ -18,6 +18,7 @@ pub struct Stream(*mut ffi::pa_stream);
 // A stream is shared with the threaded mainloop's thread by design. PulseAudio
 // requires callers outside that thread to hold the mainloop lock, which this
 // wrapper doesn't track.
+unsafe impl Send for Stream {}
 unsafe impl Sync for Stream {}
 
 // Note: For all clippy allowed warnings, see https://github.com/mozilla/cubeb-pulse-rs/issues/95

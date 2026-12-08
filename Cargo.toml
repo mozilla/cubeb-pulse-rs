@@ -14,7 +14,7 @@ gecko-in-tree = ["cubeb-backend/gecko-in-tree"]
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-cubeb-backend = "0.39"
+cubeb-backend = { git = "https://github.com/mozilla/cubeb-rs", branch = "ops-take-shared-self" }
 pulse-ffi = { path = "pulse-ffi" }
 pulse = { path = "pulse-rs" }
 semver = "1.0"

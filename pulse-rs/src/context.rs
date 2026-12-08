@@ -73,6 +73,10 @@ macro_rules! op_or_err {
 #[derive(Debug)]
 pub struct Context(*mut ffi::pa_context);
 
+// Like streams, a context is shared with the threaded mainloop's thread by
+// design; callers outside it must hold the mainloop lock.
+unsafe impl Send for Context {}
+
 impl Context {
     pub fn new<'a, OPT>(api: &MainloopApi, name: OPT) -> Option<Self>
     where

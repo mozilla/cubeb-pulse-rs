@@ -18,6 +18,7 @@ use std::ptr;
 /// A pointer that cubeb's C API gave us, or that we hand back to it. Rust
 /// never dereferences it, so sharing it with the PulseAudio mainloop thread
 /// is sound.
+#[repr(transparent)]
 struct OpaquePtr<T>(*mut T);
 
 unsafe impl<T> Send for OpaquePtr<T> {}

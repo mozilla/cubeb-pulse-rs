@@ -266,6 +266,10 @@ mod dynamic_fns {
         _lib: *mut ::libc::c_void,
     }
 
+    // The handle is only passed to dlclose on drop.
+    unsafe impl Send for LibLoader {}
+    unsafe impl Sync for LibLoader {}
+
     impl LibLoader {
         pub fn path(&self) -> Option<CString> {
             unsafe { dso_path(PA_GET_LIBRARY_VERSION) }

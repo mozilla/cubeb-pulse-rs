@@ -17,10 +17,9 @@ use ringbuf::{HeapCons, HeapProd, HeapRb as RingBuffer};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_long, c_void};
 use std::ptr;
-use std::rc::Rc;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use self::LinearInputBuffer::*;
 use self::RingBufferConsumer::*;
@@ -266,18 +265,16 @@ impl std::fmt::Debug for BufferManager {
     }
 }
 
-/// The `cubeb_stream` handle given to C. cubeb-backend turns every API call
-/// into a `&mut PulseStream`, so nothing PulseAudio callbacks can reach lives
-/// here: that state is in `StreamShared`, which is only ever accessed through
-/// shared references.
+/// The `cubeb_stream` handle given to C. cubeb-backend calls `StreamOps` on it
+/// from any thread; PulseAudio callbacks only reach `StreamShared`.
 #[repr(C)]
 #[derive(Debug)]
 pub struct PulseStream<'ctx> {
     // cubeb's C API reads these two through its `cubeb_stream` header.
-    context: *mut ffi::cubeb,
-    user_ptr: *mut c_void,
-    // Behind an `Rc` for the same reason as `PulseContext::shared`.
-    shared: Rc<StreamShared<'ctx>>,
+    context: OpaquePtr<ffi::cubeb>,
+    user_ptr: OpaquePtr<c_void>,
+    // A separate allocation for the same reason as `PulseContext::shared`.
+    shared: Arc<StreamShared<'ctx>>,
 }
 
 /// Stream state shared between the caller's threads and PulseAudio callbacks
@@ -309,8 +306,9 @@ struct StreamShared<'ctx> {
 
 impl<'ctx> PulseStream<'ctx> {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        context: &'ctx PulseContext,
+    pub(super) fn new(
+        context: &'ctx ContextShared,
+        pa_context: &pulse::Context,
         stream_name: Option<&CStr>,
         input_device: DeviceId,
         input_stream_params: Option<&StreamParamsRef>,
@@ -444,12 +442,6 @@ impl<'ctx> PulseStream<'ctx> {
             }
         }
 
-        let pa_context = context
-            .context
-            .as_ref()
-            .expect("stream_init initializes the context");
-        let context: &'ctx ContextShared = &context.shared;
-
         // Stable, versioned module-stream-restore.id for this application's
         // playback streams, so PulseAudio keys the remembered volume on a
         // value we control rather than the default by-application-name key.
@@ -507,7 +499,7 @@ impl<'ctx> PulseStream<'ctx> {
         });
 
         let mut stm = Box::<Self>::new_uninit();
-        let shared = Rc::new(StreamShared {
+        let shared = Arc::new(StreamShared {
             context,
             handle: OpaquePtr(stm.as_mut_ptr().cast()),
             user_ptr: OpaquePtr(user_ptr),
@@ -529,8 +521,8 @@ impl<'ctx> PulseStream<'ctx> {
         let stm = Box::write(
             stm,
             PulseStream {
-                context: context.handle.0,
-                user_ptr,
+                context: context.handle,
+                user_ptr: OpaquePtr(user_ptr),
                 shared,
             },
         );
@@ -709,7 +701,7 @@ impl Drop for StreamShared<'_> {
 }
 
 impl StreamOps for PulseStream<'_> {
-    fn start(&mut self) -> Result<()> {
+    fn start(&self) -> Result<()> {
         fn output_preroll(a: &pulse::MainloopApi, e: *mut pa_defer_event, stm: &StreamShared<'_>) {
             let output_preroll_event = stm
                 .output_preroll_event
@@ -770,7 +762,7 @@ impl StreamOps for PulseStream<'_> {
         Ok(())
     }
 
-    fn stop(&mut self) -> Result<()> {
+    fn stop(&self) -> Result<()> {
         let shared = &*self.shared;
         {
             let _mainloop_lock = shared.context.mainloop.lock_guard();
@@ -792,7 +784,7 @@ impl StreamOps for PulseStream<'_> {
         Ok(())
     }
 
-    fn position(&mut self) -> Result<u64> {
+    fn position(&self) -> Result<u64> {
         let shared = &*self.shared;
         let _mainloop_lock = shared.context.mainloop.lock_guard_if_needed();
 
@@ -813,7 +805,7 @@ impl StreamOps for PulseStream<'_> {
         }
     }
 
-    fn latency(&mut self) -> Result<u32> {
+    fn latency(&self) -> Result<u32> {
         let shared = &*self.shared;
         let _mainloop_lock = shared.context.mainloop.lock_guard_if_needed();
 
@@ -839,7 +831,7 @@ impl StreamOps for PulseStream<'_> {
         }
     }
 
-    fn input_latency(&mut self) -> Result<u32> {
+    fn input_latency(&self) -> Result<u32> {
         let shared = &*self.shared;
         let _mainloop_lock = shared.context.mainloop.lock_guard_if_needed();
 
@@ -865,7 +857,7 @@ impl StreamOps for PulseStream<'_> {
         }
     }
 
-    fn set_volume(&mut self, volume: f32) -> Result<()> {
+    fn set_volume(&self, volume: f32) -> Result<()> {
         let shared = &*self.shared;
         match shared.output_stream {
             None => {
@@ -879,7 +871,7 @@ impl StreamOps for PulseStream<'_> {
         }
     }
 
-    fn set_name(&mut self, name: &CStr) -> Result<()> {
+    fn set_name(&self, name: &CStr) -> Result<()> {
         let shared = &*self.shared;
         match shared.output_stream {
             None => {
@@ -900,7 +892,7 @@ impl StreamOps for PulseStream<'_> {
         }
     }
 
-    fn current_device(&mut self) -> Result<&DeviceRef> {
+    fn current_device(&self) -> Result<&DeviceRef> {
         let shared = &*self.shared;
         if shared.context.version_0_9_8 {
             let _mainloop_lock = shared.context.mainloop.lock_guard_if_needed();
@@ -934,15 +926,15 @@ impl StreamOps for PulseStream<'_> {
         }
     }
 
-    fn set_input_mute(&mut self, _mute: bool) -> Result<()> {
+    fn set_input_mute(&self, _mute: bool) -> Result<()> {
         Err(Error::NotSupported)
     }
 
-    fn set_input_processing_params(&mut self, _params: InputProcessingParams) -> Result<()> {
+    fn set_input_processing_params(&self, _params: InputProcessingParams) -> Result<()> {
         Err(Error::NotSupported)
     }
 
-    fn device_destroy(&mut self, device: &DeviceRef) -> Result<()> {
+    fn device_destroy(&self, device: &DeviceRef) -> Result<()> {
         if device.as_ptr().is_null() {
             cubeb_log!("Error: can't destroy null device");
             Err(Error::Error)
@@ -955,7 +947,7 @@ impl StreamOps for PulseStream<'_> {
     }
 
     fn register_device_changed_callback(
-        &mut self,
+        &self,
         _: ffi::cubeb_device_changed_callback,
     ) -> Result<()> {
         Err(Error::NotSupported)
