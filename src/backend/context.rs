@@ -315,11 +315,11 @@ impl PulseContext {
         }
 
         fn success(_: &pulse::Context, success: i32, user_data: *mut c_void) {
-            let ctx = unsafe { &*(user_data as *mut PulseContext) };
+            let mainloop = unsafe { &*(user_data as *const pulse::ThreadedMainloop) };
             if success != 1 {
                 cubeb_log!("subscribe_success ignored failure: {}", success);
             }
-            ctx.mainloop.signal();
+            mainloop.signal();
         }
 
         let user_data: *mut c_void = self as *const _ as *mut _;
@@ -328,7 +328,7 @@ impl PulseContext {
 
             context.set_subscribe_callback(update_collection, user_data);
 
-            if let Ok(o) = context.subscribe(mask, success, self as *const _ as *mut _) {
+            if let Ok(o) = context.subscribe(mask, success, &self.mainloop as *const _ as *mut _) {
                 self.operation_wait(None, &o);
             } else {
                 cubeb_log!("Error: context subscribe failed");
@@ -717,14 +717,13 @@ impl PulseContext {
 
     fn context_destroy(&mut self) {
         fn drain_complete(_: &pulse::Context, u: *mut c_void) {
-            let ctx = unsafe { &*(u as *mut PulseContext) };
-            ctx.mainloop.signal();
+            let mainloop = unsafe { &*(u as *const pulse::ThreadedMainloop) };
+            mainloop.signal();
         }
 
-        let context_ptr: *mut c_void = self as *mut _ as *mut _;
         let _mainloop_lock = self.mainloop.lock_guard();
         if let Some(ref context) = self.context {
-            if let Ok(o) = context.drain(drain_complete, context_ptr) {
+            if let Ok(o) = context.drain(drain_complete, &self.mainloop as *const _ as *mut _) {
                 self.operation_wait(None, &o);
             }
         }

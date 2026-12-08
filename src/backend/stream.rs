@@ -866,7 +866,11 @@ impl StreamOps for PulseStream<'_> {
             }
             Some(ref stm) => {
                 let _mainloop_lock = self.context.mainloop.lock_guard();
-                if let Ok(o) = stm.set_name(name, stream_success, self as *const _ as *mut _) {
+                if let Ok(o) = stm.set_name(
+                    name,
+                    stream_success,
+                    &self.context.mainloop as *const _ as *mut _,
+                ) {
                     self.context.operation_wait(stm, &o);
                 }
                 Ok(())
@@ -1026,7 +1030,7 @@ impl PulseStream<'_> {
             if let Ok(o) = stm.cork(
                 state.is_cork() as i32,
                 stream_success,
-                self as *const _ as *mut _,
+                &self.context.mainloop as *const _ as *mut _,
             ) {
                 self.context.operation_wait(stream, &o);
             }
@@ -1053,7 +1057,9 @@ impl PulseStream<'_> {
         let mut r = false;
 
         if let Some(ref stm) = self.output_stream {
-            if let Ok(o) = stm.update_timing_info(stream_success, self as *const _ as *mut _) {
+            if let Ok(o) =
+                stm.update_timing_info(stream_success, &self.context.mainloop as *const _ as *mut _)
+            {
                 r = self.context.operation_wait(stm, &o);
             }
 
@@ -1063,7 +1069,9 @@ impl PulseStream<'_> {
         }
 
         if let Some(ref stm) = self.input_stream {
-            if let Ok(o) = stm.update_timing_info(stream_success, self as *const _ as *mut _) {
+            if let Ok(o) =
+                stm.update_timing_info(stream_success, &self.context.mainloop as *const _ as *mut _)
+            {
                 r = self.context.operation_wait(stm, &o);
             }
         }
@@ -1307,11 +1315,11 @@ impl PulseStream<'_> {
 }
 
 fn stream_success(_: &pulse::Stream, success: i32, u: *mut c_void) {
-    let stm = unsafe { &*(u as *mut PulseStream) };
+    let mainloop = unsafe { &*(u as *const pulse::ThreadedMainloop) };
     if success != 1 {
         cubeb_log!("stream_success ignored failure: {}", success);
     }
-    stm.context.mainloop.signal();
+    mainloop.signal();
 }
 
 #[cfg(all(test, not(feature = "pulse-dlopen")))]
