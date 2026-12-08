@@ -271,7 +271,6 @@ pub struct PulseStream<'ctx> {
     output_stream: Option<pulse::Stream>,
     input_stream: Option<pulse::Stream>,
     input_creation_denied: bool,
-    creating: bool,
     data_callback: ffi::cubeb_data_callback,
     state_callback: ffi::cubeb_state_callback,
     output_preroll_event: AtomicPtr<pa_defer_event>,
@@ -329,7 +328,7 @@ impl<'ctx> PulseStream<'ctx> {
             let stm = unsafe { &mut *(u as *mut PulseStream) };
             // PulseAudio invokes this callback under the mainloop lock. Capture
             // errno here before another operation can replace the context error.
-            if stm.creating && s.get_state() == pulse::StreamState::Failed {
+            if s.get_state() == pulse::StreamState::Failed {
                 if let Some(context) = s.get_context() {
                     if context.get_state().is_good() && context.errno() == pulse_ffi::PA_ERR_ACCESS
                     {
@@ -454,7 +453,6 @@ impl<'ctx> PulseStream<'ctx> {
             output_stream: None,
             input_stream: None,
             input_creation_denied: false,
-            creating: true,
             data_callback,
             state_callback,
             user_ptr,
@@ -579,15 +577,8 @@ impl<'ctx> PulseStream<'ctx> {
                         if let Err(e) = connect_result {
                             cubeb_log!("Input stream connect error: {}", e);
                             drop(mainloop_lock.take());
-                            let error = if e
-                                == pulse::ErrorCode::from_error_code(pulse_ffi::PA_ERR_ACCESS)
-                            {
-                                Error::PermissionDenied
-                            } else {
-                                Error::Error
-                            };
                             stm.destroy();
-                            return Err(error);
+                            return Err(Error::Error);
                         }
                     }
                     Err(e) => {
@@ -610,9 +601,7 @@ impl<'ctx> PulseStream<'ctx> {
                 ))
             }
 
-            let ready = stm.wait_until_ready();
-            stm.creating = false;
-            let r = if ready {
+            let r = if stm.wait_until_ready() {
                 /* force a timing update now, otherwise timing info does not become valid
                 until some point after initialization has completed. */
                 stm.update_timing_info()

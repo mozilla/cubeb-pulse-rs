@@ -163,13 +163,7 @@ impl Stream {
                 flags.into(),
             )
         };
-        if r < 0 {
-            let err = self
-                .get_context()
-                .map_or(ffi::PA_ERR_UNKNOWN, |c| c.errno());
-            return Err(ErrorCode::from_error_code(err));
-        }
-        Ok(())
+        error_result!((), r)
     }
 
     pub fn disconnect(&self) -> Result<()> {
