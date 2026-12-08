@@ -203,13 +203,11 @@ impl PulseContext {
         }
 
         if ctx.mainloop.start().is_err() {
-            ctx.destroy();
             cubeb_log!("Error: couldn't start pulse's mainloop");
             return Err(Error::Error);
         }
 
         if ctx.context_init().is_err() {
-            ctx.destroy();
             cubeb_log!("Error: couldn't init pulse's context");
             return Err(Error::Error);
         }
@@ -234,28 +232,6 @@ impl PulseContext {
 
         // Return the result.
         Ok(ctx)
-    }
-
-    pub fn destroy(&mut self) {
-        self.context_destroy();
-
-        assert!(
-            self.input_collection_changed
-                .lock()
-                .unwrap()
-                .callback
-                .is_none()
-                && self
-                    .output_collection_changed
-                    .lock()
-                    .unwrap()
-                    .callback
-                    .is_none()
-        );
-
-        if !self.mainloop.is_null() {
-            self.mainloop.stop();
-        }
     }
 
     fn subscribe_notifications(&mut self, mask: pulse::SubscriptionMask) -> Result<()> {
@@ -634,7 +610,25 @@ impl ContextOps for PulseContext {
 
 impl Drop for PulseContext {
     fn drop(&mut self) {
-        self.destroy();
+        self.context_destroy();
+
+        assert!(
+            self.input_collection_changed
+                .lock()
+                .unwrap()
+                .callback
+                .is_none()
+                && self
+                    .output_collection_changed
+                    .lock()
+                    .unwrap()
+                    .callback
+                    .is_none()
+        );
+
+        if !self.mainloop.is_null() {
+            self.mainloop.stop();
+        }
     }
 }
 
@@ -697,13 +691,12 @@ impl PulseContext {
         }
 
         let _mainloop_lock = self.mainloop.lock_guard();
-        if let Some(ref context) = self.context {
-            if let Ok(o) = context.drain(drain_complete, &self.mainloop as *const _ as *mut _) {
-                self.operation_wait(|| context.get_state().is_good(), &o);
-            }
-        }
         if let Some(ctx) = self.context.take() {
+            if let Ok(o) = ctx.drain(drain_complete, &self.mainloop as *const _ as *mut _) {
+                self.operation_wait(|| ctx.get_state().is_good(), &o);
+            }
             ctx.clear_state_callback();
+            ctx.clear_subscribe_callback();
             ctx.disconnect();
             ctx.unref();
         }

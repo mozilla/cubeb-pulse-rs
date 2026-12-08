@@ -484,7 +484,7 @@ impl<'ctx> PulseStream<'ctx> {
         });
 
         if let Some(ref context) = stm.context.context {
-            let mut mainloop_lock = Some(stm.context.mainloop.lock_guard());
+            let _mainloop_lock = stm.context.mainloop.lock_guard();
 
             // Setup output stream
             if let Some(stream_params) = output_stream_params {
@@ -525,19 +525,15 @@ impl<'ctx> PulseStream<'ctx> {
                         let connect_result =
                             s.connect_playback(device_name, &battr, stream_flags, None, None);
                         // Set output_stream before checking connect_result so
-                        // destroy() can clean up the stream on error.
+                        // Drop can clean up the stream on error.
                         stm.output_stream = Some(s);
                         if let Err(e) = connect_result {
                             cubeb_log!("Output stream connect error: {}", e);
-                            drop(mainloop_lock.take());
-                            stm.destroy();
                             return Err(Error::Error);
                         }
                     }
                     Err(e) => {
                         cubeb_log!("Output stream initialization error");
-                        drop(mainloop_lock.take());
-                        stm.destroy();
                         return Err(e);
                     }
                 }
@@ -575,19 +571,15 @@ impl<'ctx> PulseStream<'ctx> {
                         }
                         let connect_result = s.connect_record(device_name, &battr, stream_flags);
                         // Set input_stream before checking connect_result so
-                        // destroy() can clean up the stream on error.
+                        // Drop can clean up the stream on error.
                         stm.input_stream = Some(s);
                         if let Err(e) = connect_result {
                             cubeb_log!("Input stream connect error: {}", e);
-                            drop(mainloop_lock.take());
-                            stm.destroy();
                             return Err(Error::Error);
                         }
                     }
                     Err(e) => {
                         cubeb_log!("Input stream initialization error");
-                        drop(mainloop_lock.take());
-                        stm.destroy();
                         return Err(e);
                     }
                 }
@@ -618,8 +610,6 @@ impl<'ctx> PulseStream<'ctx> {
                 } else {
                     Error::Error
                 };
-                drop(mainloop_lock.take());
-                stm.destroy();
                 cubeb_log!("Error while waiting for the stream to be ready");
                 return Err(error);
             }
@@ -656,8 +646,10 @@ impl<'ctx> PulseStream<'ctx> {
 
         Ok(stm)
     }
+}
 
-    fn destroy(&mut self) {
+impl Drop for PulseStream<'_> {
+    fn drop(&mut self) {
         {
             let _mainloop_lock = self.context.mainloop.lock_guard();
             self.shutdown.store(true, Ordering::Relaxed);
@@ -685,12 +677,6 @@ impl<'ctx> PulseStream<'ctx> {
             let _ = stm.disconnect();
             stm.unref();
         }
-    }
-}
-
-impl Drop for PulseStream<'_> {
-    fn drop(&mut self) {
-        self.destroy();
     }
 }
 
