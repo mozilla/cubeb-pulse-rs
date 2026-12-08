@@ -11,7 +11,6 @@ use cubeb_backend::{
 use pulse::{self, ProplistExt};
 use pulse_ffi::*;
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::default::Default;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
@@ -48,7 +47,7 @@ pub struct PulseContext {
     pub version_0_9_8: bool,
     #[cfg(feature = "pulse-dlopen")]
     pub libpulse: LibLoader,
-    devids: RefCell<Intern>,
+    devids: Intern,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -97,7 +96,7 @@ impl PulseContext {
             error: AtomicBool::new(true),
             version_0_9_8: false,
             version_2_0_0: false,
-            devids: RefCell::new(Intern::new()),
+            devids: Intern::new(),
         });
 
         Ok(ctx)
@@ -118,7 +117,7 @@ impl PulseContext {
             error: AtomicBool::new(true),
             version_0_9_8: false,
             version_2_0_0: false,
-            devids: RefCell::new(Intern::new()),
+            devids: Intern::new(),
         }))
     }
 
@@ -383,65 +382,39 @@ impl ContextOps for PulseContext {
     }
 
     fn enumerate_devices(&mut self, devtype: DeviceType) -> Result<Box<[DeviceInfo]>> {
+        // SinkInfo and SourceInfo share these fields but no common type.
+        macro_rules! pulse_device {
+            ($ctx:expr, $info:expr, $device_type:expr) => {{
+                let info = $info;
+                let proplist = info.proplist();
+                PulseDevice {
+                    device_type: $device_type,
+                    name: unsafe { CStr::from_ptr(info.name) }.to_owned(),
+                    description: unsafe { CStr::from_ptr(info.description) }.to_owned(),
+                    group_id: proplist.gets("sysfs.path").map(CStr::to_owned),
+                    vendor_name: proplist.gets("device.vendor.name").map(CStr::to_owned),
+                    state: $ctx.state_from_port(info.active_port),
+                    sample_spec: info.sample_spec,
+                    max_channels: u32::from(info.channel_map.channels),
+                }
+            }};
+        }
+
         fn add_output_device(
             _: &pulse::Context,
             i: *const pulse::SinkInfo,
             eol: i32,
             user_data: *mut c_void,
         ) {
-            let list_data = unsafe { &mut *(user_data as *mut PulseDevListData) };
-            let ctx = list_data.context;
-
+            let data = unsafe { &*(user_data as *const PulseDevListData) };
             if eol != 0 {
-                ctx.mainloop.signal();
+                data.context.mainloop.signal();
                 return;
             }
 
             debug_assert!(!i.is_null());
-            debug_assert!(!user_data.is_null());
-
-            let info = unsafe { &*i };
-
-            let group_id = match info.proplist().gets("sysfs.path") {
-                Some(p) => p.to_owned().into_raw(),
-                _ => ptr::null_mut(),
-            };
-
-            let vendor_name = match info.proplist().gets("device.vendor.name") {
-                Some(p) => p.to_owned().into_raw(),
-                _ => ptr::null_mut(),
-            };
-
-            let info_name = unsafe { CStr::from_ptr(info.name) };
-            let info_description = unsafe { CStr::from_ptr(info.description) }.to_owned();
-
-            let preferred = if *info_name == *list_data.default_sink_name {
-                ffi::CUBEB_DEVICE_PREF_ALL
-            } else {
-                ffi::CUBEB_DEVICE_PREF_NONE
-            };
-
-            let device_id = ctx.devids.borrow_mut().add(info_name);
-            let friendly_name = info_description.into_raw();
-            let devinfo = ffi::cubeb_device_info {
-                device_id,
-                devid: device_id as ffi::cubeb_devid,
-                friendly_name,
-                group_id,
-                vendor_name,
-                device_type: ffi::CUBEB_DEVICE_TYPE_OUTPUT,
-                state: ctx.state_from_port(info.active_port),
-                preferred,
-                format: ffi::CUBEB_DEVICE_FMT_ALL,
-                default_format: pulse_format_to_cubeb_format(info.sample_spec.format),
-                max_channels: u32::from(info.channel_map.channels),
-                min_rate: 1,
-                max_rate: PA_RATE_MAX,
-                default_rate: info.sample_spec.rate,
-                latency_lo: 0,
-                latency_hi: 0,
-            };
-            list_data.devinfo.push(devinfo.into());
+            let device = pulse_device!(data.context, unsafe { &*i }, ffi::CUBEB_DEVICE_TYPE_OUTPUT);
+            data.list.lock().unwrap().devices.push(device);
         }
 
         fn add_input_device(
@@ -450,60 +423,15 @@ impl ContextOps for PulseContext {
             eol: i32,
             user_data: *mut c_void,
         ) {
-            let list_data = unsafe { &mut *(user_data as *mut PulseDevListData) };
-            let ctx = list_data.context;
-
+            let data = unsafe { &*(user_data as *const PulseDevListData) };
             if eol != 0 {
-                ctx.mainloop.signal();
+                data.context.mainloop.signal();
                 return;
             }
 
-            debug_assert!(!user_data.is_null());
             debug_assert!(!i.is_null());
-
-            let info = unsafe { &*i };
-
-            let group_id = match info.proplist().gets("sysfs.path") {
-                Some(p) => p.to_owned().into_raw(),
-                _ => ptr::null_mut(),
-            };
-
-            let vendor_name = match info.proplist().gets("device.vendor.name") {
-                Some(p) => p.to_owned().into_raw(),
-                _ => ptr::null_mut(),
-            };
-
-            let info_name = unsafe { CStr::from_ptr(info.name) };
-            let info_description = unsafe { CStr::from_ptr(info.description) }.to_owned();
-
-            let preferred = if *info_name == *list_data.default_source_name {
-                ffi::CUBEB_DEVICE_PREF_ALL
-            } else {
-                ffi::CUBEB_DEVICE_PREF_NONE
-            };
-
-            let device_id = ctx.devids.borrow_mut().add(info_name);
-            let friendly_name = info_description.into_raw();
-            let devinfo = ffi::cubeb_device_info {
-                device_id,
-                devid: device_id as ffi::cubeb_devid,
-                friendly_name,
-                group_id,
-                vendor_name,
-                device_type: ffi::CUBEB_DEVICE_TYPE_INPUT,
-                state: ctx.state_from_port(info.active_port),
-                preferred,
-                format: ffi::CUBEB_DEVICE_FMT_ALL,
-                default_format: pulse_format_to_cubeb_format(info.sample_spec.format),
-                max_channels: u32::from(info.channel_map.channels),
-                min_rate: 1,
-                max_rate: PA_RATE_MAX,
-                default_rate: info.sample_spec.rate,
-                latency_lo: 0,
-                latency_hi: 0,
-            };
-
-            list_data.devinfo.push(devinfo.into());
+            let device = pulse_device!(data.context, unsafe { &*i }, ffi::CUBEB_DEVICE_TYPE_INPUT);
+            data.list.lock().unwrap().devices.push(device);
         }
 
         fn default_device_names(
@@ -511,49 +439,96 @@ impl ContextOps for PulseContext {
             info: Option<&pulse::ServerInfo>,
             user_data: *mut c_void,
         ) {
-            let list_data = unsafe { &mut *(user_data as *mut PulseDevListData) };
-
+            let data = unsafe { &*(user_data as *const PulseDevListData) };
             if let Some(info) = info {
-                list_data.default_sink_name = super::try_cstr_from(info.default_sink_name)
+                let mut list = data.list.lock().unwrap();
+                list.default_sink_name = super::try_cstr_from(info.default_sink_name)
                     .map(|s| s.to_owned())
                     .unwrap_or_default();
-                list_data.default_source_name = super::try_cstr_from(info.default_source_name)
+                list.default_source_name = super::try_cstr_from(info.default_source_name)
                     .map(|s| s.to_owned())
                     .unwrap_or_default();
             }
 
-            list_data.context.mainloop.signal();
+            data.context.mainloop.signal();
         }
 
-        let mut user_data = PulseDevListData::new(self);
+        let data = PulseDevListData {
+            context: self,
+            list: Mutex::default(),
+        };
+        let user_data = &data as *const PulseDevListData as *mut c_void;
 
         if let Some(ref context) = self.context {
             let _mainloop_lock = self.mainloop.lock_guard();
+            let context_is_good = || context.get_state().is_good();
 
-            if let Ok(o) =
-                context.get_server_info(default_device_names, &mut user_data as *mut _ as *mut _)
-            {
-                self.operation_wait(|| context.get_state().is_good(), &o);
+            // For each operation below, `data` outlives it: either it
+            // completes in operation_wait, or dropping it cancels it.
+            if let Ok(o) = context.get_server_info(default_device_names, user_data) {
+                self.operation_wait(context_is_good, &o);
             }
 
             if devtype.contains(DeviceType::OUTPUT) {
-                if let Ok(o) = context
-                    .get_sink_info_list(add_output_device, &mut user_data as *mut _ as *mut _)
-                {
-                    self.operation_wait(|| context.get_state().is_good(), &o);
+                if let Ok(o) = context.get_sink_info_list(add_output_device, user_data) {
+                    self.operation_wait(context_is_good, &o);
                 }
             }
 
             if devtype.contains(DeviceType::INPUT) {
-                if let Ok(o) = context
-                    .get_source_info_list(add_input_device, &mut user_data as *mut _ as *mut _)
-                {
-                    self.operation_wait(|| context.get_state().is_good(), &o);
+                if let Ok(o) = context.get_source_info_list(add_input_device, user_data) {
+                    self.operation_wait(context_is_good, &o);
                 }
             }
         }
 
-        Ok(user_data.devinfo.into_boxed_slice())
+        let DevList {
+            default_sink_name,
+            default_source_name,
+            devices,
+        } = data.list.into_inner().unwrap();
+
+        let devinfo: Vec<DeviceInfo> = devices
+            .into_iter()
+            .map(|dev| {
+                let default_name = if dev.device_type == ffi::CUBEB_DEVICE_TYPE_OUTPUT {
+                    &default_sink_name
+                } else {
+                    &default_source_name
+                };
+                let preferred = if dev.name == *default_name {
+                    ffi::CUBEB_DEVICE_PREF_ALL
+                } else {
+                    ffi::CUBEB_DEVICE_PREF_NONE
+                };
+                let device_id = self.devids.add(&dev.name);
+                ffi::cubeb_device_info {
+                    device_id,
+                    devid: device_id as ffi::cubeb_devid,
+                    friendly_name: dev.description.into_raw(),
+                    group_id: dev
+                        .group_id
+                        .map_or(ptr::null(), |s| s.into_raw().cast_const()),
+                    vendor_name: dev
+                        .vendor_name
+                        .map_or(ptr::null(), |s| s.into_raw().cast_const()),
+                    device_type: dev.device_type,
+                    state: dev.state,
+                    preferred,
+                    format: ffi::CUBEB_DEVICE_FMT_ALL,
+                    default_format: pulse_format_to_cubeb_format(dev.sample_spec.format),
+                    max_channels: dev.max_channels,
+                    min_rate: 1,
+                    max_rate: PA_RATE_MAX,
+                    default_rate: dev.sample_spec.rate,
+                    latency_lo: 0,
+                    latency_hi: 0,
+                }
+                .into()
+            })
+            .collect();
+
+        Ok(devinfo.into_boxed_slice())
     }
 
     fn device_collection_destroy(&mut self, collection: Box<[DeviceInfo]>) -> Result<()> {
@@ -786,25 +761,27 @@ impl PulseContext {
     }
 }
 
-struct PulseDevListData<'a> {
-    default_sink_name: CString,
-    default_source_name: CString,
-    devinfo: Vec<DeviceInfo>,
-    context: &'a PulseContext,
+struct PulseDevice {
+    device_type: ffi::cubeb_device_type,
+    name: CString,
+    description: CString,
+    group_id: Option<CString>,
+    vendor_name: Option<CString>,
+    state: ffi::cubeb_device_state,
+    sample_spec: pulse::SampleSpec,
+    max_channels: u32,
 }
 
-impl<'a> PulseDevListData<'a> {
-    pub fn new<'b>(context: &'b PulseContext) -> Self
-    where
-        'b: 'a,
-    {
-        PulseDevListData {
-            default_sink_name: CString::default(),
-            default_source_name: CString::default(),
-            devinfo: Vec::new(),
-            context,
-        }
-    }
+#[derive(Default)]
+struct DevList {
+    default_sink_name: CString,
+    default_source_name: CString,
+    devices: Vec<PulseDevice>,
+}
+
+struct PulseDevListData<'a> {
+    context: &'a PulseContext,
+    list: Mutex<DevList>,
 }
 
 fn pulse_format_to_cubeb_format(format: pa_sample_format_t) -> ffi::cubeb_device_fmt {
