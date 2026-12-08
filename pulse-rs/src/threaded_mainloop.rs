@@ -14,6 +14,7 @@ pub struct ThreadedMainloop(*mut ffi::pa_threaded_mainloop);
 
 // pa_threaded_mainloop's lock, wait and signal functions exist to be called
 // from several threads.
+unsafe impl Send for ThreadedMainloop {}
 unsafe impl Sync for ThreadedMainloop {}
 
 #[derive(Debug)]
