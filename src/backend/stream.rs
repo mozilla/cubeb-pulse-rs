@@ -1170,9 +1170,8 @@ impl StreamShared<'_> {
             a: &pulse::MainloopApi,
             e: *mut pa_time_event,
             _tv: &pulse::TimeVal,
-            u: *mut c_void,
+            stm: &StreamShared<'_>,
         ) {
-            let stm = unsafe { &*(u as *const StreamShared) };
             cubeb_logv!("Drain finished callback.");
             let drain_timer = stm.drain_timer.load(Ordering::Acquire);
             debug_assert_eq!(drain_timer, e);
@@ -1312,13 +1311,15 @@ impl StreamShared<'_> {
                                 "drain timer already armed; stream restarted while draining"
                             );
                             if let Some(context) = stm.get_context() {
-                                // stop() and Drop free the timer before
-                                // `self` is released.
-                                let drain_timer = context.rttime_new(
-                                    pulse::rtclock_now() + 2 * latency,
-                                    drained_cb,
-                                    self as *const StreamShared as *mut c_void,
-                                );
+                                // SAFETY: stop() and Drop free the timer
+                                // before `self` is released.
+                                let drain_timer = unsafe {
+                                    context.rttime_new(
+                                        pulse::rtclock_now() + 2 * latency,
+                                        drained_cb,
+                                        self,
+                                    )
+                                };
                                 self.drain_timer.store(drain_timer, Ordering::Release);
                             }
                             self.shutdown.store(true, Ordering::Relaxed);

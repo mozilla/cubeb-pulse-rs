@@ -132,10 +132,8 @@ impl ContextShared {
     }
 }
 
-fn server_info_cb(context: &pulse::Context, info: Option<&pulse::ServerInfo>, u: *mut c_void) {
-    let ctx = unsafe { &*(u as *const ContextShared) };
-    fn sink_info_cb(_: &pulse::Context, i: *const pulse::SinkInfo, eol: i32, u: *mut c_void) {
-        let ctx = unsafe { &*(u as *const ContextShared) };
+fn server_info_cb(context: &pulse::Context, info: Option<&pulse::ServerInfo>, ctx: &ContextShared) {
+    fn sink_info_cb(_: &pulse::Context, i: *const pulse::SinkInfo, eol: i32, ctx: &ContextShared) {
         if eol == 0 {
             let info = unsafe { &*i };
             cubeb_log!(
@@ -191,7 +189,9 @@ fn server_info_cb(context: &pulse::Context, info: Option<&pulse::ServerInfo>, u:
     // Fire-and-forget: detach to release our ref without canceling.
     // PulseAudio holds its own ref while the operation is in flight;
     // context_destroy's drain ensures it completes before teardown.
-    match context.get_sink_info_by_name(try_cstr_from(info.default_sink_name), sink_info_cb, u) {
+    match unsafe {
+        context.get_sink_info_by_name(try_cstr_from(info.default_sink_name), sink_info_cb, ctx)
+    } {
         Ok(o) => o.detach(),
         Err(e) => {
             cubeb_log!("Error: get_sink_info_by_name failed: {}", e);
@@ -204,9 +204,8 @@ fn update_collection(
     context: &pulse::Context,
     event: pulse::SubscriptionEvent,
     index: u32,
-    u: *mut c_void,
+    ctx: &ContextShared,
 ) {
-    let ctx = unsafe { &*(u as *const ContextShared) };
     let (f, t) = (event.event_facility(), event.event_type());
     if (f == pulse::SubscriptionEventFacility::Source)
         | (f == pulse::SubscriptionEventFacility::Sink)
@@ -239,7 +238,7 @@ fn update_collection(
         cubeb_log!("Server changed {}", index as i32);
         // Fire-and-forget: detach to release our ref without canceling.
         // context_destroy's drain ensures it completes before teardown.
-        match context.get_server_info(server_info_cb, u) {
+        match unsafe { context.get_server_info(server_info_cb, ctx) } {
             Ok(o) => o.detach(),
             Err(e) => {
                 cubeb_log!("Error: get_server_info ignored failure: {}", e);
@@ -299,10 +298,9 @@ impl PulseContext {
             let shared = &*ctx.shared;
             let _mainloop_lock = shared.mainloop.lock_guard();
             if let Some(ref context) = ctx.context {
-                // context_destroy drains this operation and the follow-up
-                // query before `shared` is dropped.
-                let userdata = shared as *const ContextShared as *mut c_void;
-                if let Ok(o) = context.get_server_info(server_info_cb, userdata) {
+                // SAFETY: context_destroy drains this operation and the
+                // follow-up query before `shared` is dropped.
+                if let Ok(o) = unsafe { context.get_server_info(server_info_cb, shared) } {
                     shared.operation_wait(|| context.get_state().is_good(), &o);
                 }
             }
@@ -318,8 +316,7 @@ impl PulseContext {
     }
 
     fn subscribe_notifications(&self, mask: pulse::SubscriptionMask) -> Result<()> {
-        fn success(_: &pulse::Context, success: i32, u: *mut c_void) {
-            let mainloop = unsafe { &*(u as *const pulse::ThreadedMainloop) };
+        fn success(_: &pulse::Context, success: i32, mainloop: &pulse::ThreadedMainloop) {
             if success != 1 {
                 cubeb_log!("subscribe_success ignored failure: {}", success);
             }
@@ -330,13 +327,12 @@ impl PulseContext {
         if let Some(ref context) = self.context {
             let _mainloop_lock = shared.mainloop.lock_guard();
 
-            // context_destroy clears the subscribe callback before `shared`
-            // is dropped, and the subscribe operation is waited for or
-            // cancelled before returning.
-            context.set_subscribe_callback(update_collection, shared as *const _ as *mut _);
+            // SAFETY: context_destroy clears the subscribe callback before
+            // `shared` is dropped, and the subscribe operation is waited for
+            // or cancelled before returning.
+            unsafe { context.set_subscribe_callback(update_collection, shared) };
 
-            if let Ok(o) = context.subscribe(mask, success, &shared.mainloop as *const _ as *mut _)
-            {
+            if let Ok(o) = unsafe { context.subscribe(mask, success, &shared.mainloop) } {
                 shared.operation_wait(|| context.get_state().is_good(), &o);
             } else {
                 cubeb_log!("Error: context subscribe failed");
@@ -413,9 +409,8 @@ impl ContextOps for PulseContext {
             _: &pulse::Context,
             i: *const pulse::SinkInfo,
             eol: i32,
-            user_data: *mut c_void,
+            data: &PulseDevListData,
         ) {
-            let data = unsafe { &*(user_data as *const PulseDevListData) };
             if eol != 0 {
                 data.context.mainloop.signal();
                 return;
@@ -430,9 +425,8 @@ impl ContextOps for PulseContext {
             _: &pulse::Context,
             i: *const pulse::SourceInfo,
             eol: i32,
-            user_data: *mut c_void,
+            data: &PulseDevListData,
         ) {
-            let data = unsafe { &*(user_data as *const PulseDevListData) };
             if eol != 0 {
                 data.context.mainloop.signal();
                 return;
@@ -446,9 +440,8 @@ impl ContextOps for PulseContext {
         fn default_device_names(
             _: &pulse::Context,
             info: Option<&pulse::ServerInfo>,
-            user_data: *mut c_void,
+            data: &PulseDevListData,
         ) {
-            let data = unsafe { &*(user_data as *const PulseDevListData) };
             if let Some(info) = info {
                 let mut list = data.list.lock().unwrap();
                 list.default_sink_name = super::try_cstr_from(info.default_sink_name)
@@ -466,27 +459,26 @@ impl ContextOps for PulseContext {
             context: &self.shared,
             list: Mutex::default(),
         };
-        let user_data = &data as *const PulseDevListData as *mut c_void;
 
         if let Some(ref context) = self.context {
             let shared = &*self.shared;
             let _mainloop_lock = shared.mainloop.lock_guard();
             let context_is_good = || context.get_state().is_good();
 
-            // For each operation below, `data` outlives it: either it
+            // SAFETY: for each operation below, `data` outlives it: either it
             // completes in operation_wait, or dropping it cancels it.
-            if let Ok(o) = context.get_server_info(default_device_names, user_data) {
+            if let Ok(o) = unsafe { context.get_server_info(default_device_names, &data) } {
                 shared.operation_wait(context_is_good, &o);
             }
 
             if devtype.contains(DeviceType::OUTPUT) {
-                if let Ok(o) = context.get_sink_info_list(add_output_device, user_data) {
+                if let Ok(o) = unsafe { context.get_sink_info_list(add_output_device, &data) } {
                     shared.operation_wait(context_is_good, &o);
                 }
             }
 
             if devtype.contains(DeviceType::INPUT) {
-                if let Ok(o) = context.get_source_info_list(add_input_device, user_data) {
+                if let Ok(o) = unsafe { context.get_source_info_list(add_input_device, &data) } {
                     shared.operation_wait(context_is_good, &o);
                 }
             }
@@ -672,8 +664,7 @@ impl Drop for PulseContext {
 impl PulseContext {
     /* Initialize PulseAudio Context */
     fn context_init(&mut self) -> Result<()> {
-        fn error_state(c: &pulse::Context, u: *mut c_void) {
-            let ctx = unsafe { &*(u as *const ContextShared) };
+        fn error_state(c: &pulse::Context, ctx: &ContextShared) {
             if !c.get_state().is_good() {
                 ctx.error.store(true, Ordering::Relaxed);
             }
@@ -697,9 +688,9 @@ impl PulseContext {
 
         let ready = {
             let _mainloop_lock = self.shared.mainloop.lock_guard();
-            // context_destroy clears the state callback before `shared` is
-            // dropped.
-            context.set_state_callback(error_state, Rc::as_ptr(&self.shared) as *mut c_void);
+            // SAFETY: context_destroy clears the state callback before
+            // `shared` is dropped.
+            unsafe { context.set_state_callback(error_state, Rc::as_ptr(&self.shared)) };
             context
                 .connect(None, pulse::ContextFlags::empty(), ptr::null())
                 .is_ok()
@@ -718,17 +709,16 @@ impl PulseContext {
     }
 
     fn context_destroy(&mut self) {
-        fn drain_complete(_: &pulse::Context, u: *mut c_void) {
-            let mainloop = unsafe { &*(u as *const pulse::ThreadedMainloop) };
+        fn drain_complete(_: &pulse::Context, mainloop: &pulse::ThreadedMainloop) {
             mainloop.signal();
         }
 
         let shared = &*self.shared;
         let _mainloop_lock = shared.mainloop.lock_guard();
         if let Some(ctx) = self.context.take() {
-            // The drain completes in operation_wait, or dropping it cancels
-            // it.
-            if let Ok(o) = ctx.drain(drain_complete, &shared.mainloop as *const _ as *mut _) {
+            // SAFETY: the drain completes in operation_wait, or dropping it
+            // cancels it.
+            if let Ok(o) = unsafe { ctx.drain(drain_complete, &shared.mainloop) } {
                 shared.operation_wait(|| ctx.get_state().is_good(), &o);
             }
             ctx.clear_state_callback();

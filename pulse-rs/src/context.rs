@@ -25,8 +25,8 @@ use std::ptr;
 // directly, so we use generic and a type parameter, and let the Rust
 // compiler fill in the name for us:
 //
-// fn get_sink_input_info<CB>(&self, ..., _: CB, ...) -> ...
-//     where CB: Fn(&Context, *const SinkInputInfo, i32, *mut c_void)
+// fn get_sink_input_info<T, CB>(&self, ..., _: CB, ...) -> ...
+//     where CB: Fn(&Context, *const SinkInputInfo, i32, &T)
 //
 // Because we aren't storing or passing any state, we assert, at run-time :-(,
 // that our functions are zero-sized:
@@ -46,6 +46,13 @@ use std::ptr;
 //
 //		mem::forget(object);
 //		result
+//
+// Userdata is typed: callers register a `*const T` and the callback receives
+// `&T`. PulseAudio runs callbacks on the mainloop thread while the
+// registering code may still use the same `T`, so callbacks only ever get
+// shared access, and `T: Sync` makes the compiler check that whatever they
+// mutate is synchronized. Registration is `unsafe` because the pointer must
+// outlive the callback, which the type system can't express across FFI.
 
 // For all clippy-ignored warnings in this file, see
 // https://github.com/mozilla/cubeb-pulse-rs/issues/95 for the effort to fix.
@@ -97,27 +104,34 @@ impl Context {
         }
     }
 
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn set_state_callback<CB>(&self, _: CB, userdata: *mut c_void)
+    /// # Safety
+    ///
+    /// `userdata` must stay valid until the callback is cleared.
+    pub unsafe fn set_state_callback<T, CB>(&self, _: CB, userdata: *const T)
     where
-        CB: Fn(&Context, *mut c_void),
+        T: Sync,
+        CB: Fn(&Context, &T),
     {
         assert_eq!(::std::mem::size_of::<CB>(), 0);
 
         // See: A note about `wrapped` functions
-        unsafe extern "C" fn wrapped<F>(c: *mut ffi::pa_context, userdata: *mut c_void)
+        unsafe extern "C" fn wrapped<T, F>(c: *mut ffi::pa_context, userdata: *mut c_void)
         where
-            F: Fn(&Context, *mut c_void),
+            F: Fn(&Context, &T),
         {
             let ctx = context::from_raw_ptr(c);
             let cb = MaybeUninit::<F>::uninit();
-            (*cb.as_ptr())(&ctx, userdata);
+            (*cb.as_ptr())(&ctx, &*userdata.cast::<T>());
             #[allow(clippy::forget_non_drop)]
             forget(ctx);
         }
 
         unsafe {
-            ffi::pa_context_set_state_callback(self.raw_mut(), Some(wrapped::<CB>), userdata);
+            ffi::pa_context_set_state_callback(
+                self.raw_mut(),
+                Some(wrapped::<T, CB>),
+                userdata.cast_mut().cast(),
+            );
         }
     }
 
@@ -157,117 +171,144 @@ impl Context {
         }
     }
 
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn drain<CB>(&self, _: CB, userdata: *mut c_void) -> Result<Operation>
+    /// # Safety
+    ///
+    /// `userdata` must stay valid until the operation completes or is cancelled.
+    pub unsafe fn drain<T, CB>(&self, _: CB, userdata: *const T) -> Result<Operation>
     where
-        CB: Fn(&Context, *mut c_void),
+        T: Sync,
+        CB: Fn(&Context, &T),
     {
         assert_eq!(::std::mem::size_of::<CB>(), 0);
 
         // See: A note about `wrapped` functions
-        unsafe extern "C" fn wrapped<F>(c: *mut ffi::pa_context, userdata: *mut c_void)
+        unsafe extern "C" fn wrapped<T, F>(c: *mut ffi::pa_context, userdata: *mut c_void)
         where
-            F: Fn(&Context, *mut c_void),
+            F: Fn(&Context, &T),
         {
             let ctx = context::from_raw_ptr(c);
             let cb = MaybeUninit::<F>::uninit();
-            (*cb.as_ptr())(&ctx, userdata);
+            (*cb.as_ptr())(&ctx, &*userdata.cast::<T>());
             #[allow(clippy::forget_non_drop)]
             forget(ctx);
         }
 
         op_or_err!(
             self,
-            ffi::pa_context_drain(self.raw_mut(), Some(wrapped::<CB>), userdata)
+            ffi::pa_context_drain(
+                self.raw_mut(),
+                Some(wrapped::<T, CB>),
+                userdata.cast_mut().cast()
+            )
         )
     }
 
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn rttime_new<CB>(
+    /// # Safety
+    ///
+    /// `userdata` must stay valid until the event fires or is freed.
+    pub unsafe fn rttime_new<T, CB>(
         &self,
         usec: USec,
         _: CB,
-        userdata: *mut c_void,
+        userdata: *const T,
     ) -> *mut ffi::pa_time_event
     where
-        CB: Fn(&MainloopApi, *mut ffi::pa_time_event, &TimeVal, *mut c_void),
+        T: Sync,
+        CB: Fn(&MainloopApi, *mut ffi::pa_time_event, &TimeVal, &T),
     {
         assert_eq!(::std::mem::size_of::<CB>(), 0);
 
         // See: A note about `wrapped` functions
-        unsafe extern "C" fn wrapped<F>(
+        unsafe extern "C" fn wrapped<T, F>(
             a: *mut ffi::pa_mainloop_api,
             e: *mut ffi::pa_time_event,
             tv: *const TimeVal,
             userdata: *mut c_void,
         ) where
-            F: Fn(&MainloopApi, *mut ffi::pa_time_event, &TimeVal, *mut c_void),
+            F: Fn(&MainloopApi, *mut ffi::pa_time_event, &TimeVal, &T),
         {
             let api = mainloop_api::from_raw_ptr(a);
             let timeval = &*tv;
             let cb = MaybeUninit::<F>::uninit();
-            (*cb.as_ptr())(&api, e, timeval, userdata);
+            (*cb.as_ptr())(&api, e, timeval, &*userdata.cast::<T>());
             #[allow(clippy::forget_non_drop)]
             forget(api);
         }
 
-        unsafe { ffi::pa_context_rttime_new(self.raw_mut(), usec, Some(wrapped::<CB>), userdata) }
+        unsafe {
+            ffi::pa_context_rttime_new(
+                self.raw_mut(),
+                usec,
+                Some(wrapped::<T, CB>),
+                userdata.cast_mut().cast(),
+            )
+        }
     }
 
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn get_server_info<CB>(&self, _: CB, userdata: *mut c_void) -> Result<Operation>
+    /// # Safety
+    ///
+    /// `userdata` must stay valid until the operation completes or is cancelled.
+    pub unsafe fn get_server_info<T, CB>(&self, _: CB, userdata: *const T) -> Result<Operation>
     where
-        CB: Fn(&Context, Option<&ServerInfo>, *mut c_void),
+        T: Sync,
+        CB: Fn(&Context, Option<&ServerInfo>, &T),
     {
         assert_eq!(::std::mem::size_of::<CB>(), 0);
 
         // See: A note about `wrapped` functions
-        unsafe extern "C" fn wrapped<F>(
+        unsafe extern "C" fn wrapped<T, F>(
             c: *mut ffi::pa_context,
             i: *const ffi::pa_server_info,
             userdata: *mut c_void,
         ) where
-            F: Fn(&Context, Option<&ServerInfo>, *mut c_void),
+            F: Fn(&Context, Option<&ServerInfo>, &T),
         {
             let info = if i.is_null() { None } else { Some(&*i) };
             let ctx = context::from_raw_ptr(c);
             let cb = MaybeUninit::<F>::uninit();
-            (*cb.as_ptr())(&ctx, info, userdata);
+            (*cb.as_ptr())(&ctx, info, &*userdata.cast::<T>());
             #[allow(clippy::forget_non_drop)]
             forget(ctx);
         }
 
         op_or_err!(
             self,
-            ffi::pa_context_get_server_info(self.raw_mut(), Some(wrapped::<CB>), userdata)
+            ffi::pa_context_get_server_info(
+                self.raw_mut(),
+                Some(wrapped::<T, CB>),
+                userdata.cast_mut().cast()
+            )
         )
     }
 
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn get_sink_info_by_name<'str, CS, CB>(
+    /// # Safety
+    ///
+    /// `userdata` must stay valid until the operation completes or is cancelled.
+    pub unsafe fn get_sink_info_by_name<'str, T, CS, CB>(
         &self,
         name: CS,
         _: CB,
-        userdata: *mut c_void,
+        userdata: *const T,
     ) -> Result<Operation>
     where
-        CB: Fn(&Context, *const SinkInfo, i32, *mut c_void),
+        T: Sync,
+        CB: Fn(&Context, *const SinkInfo, i32, &T),
         CS: Into<Option<&'str CStr>>,
     {
         assert_eq!(::std::mem::size_of::<CB>(), 0);
 
         // See: A note about `wrapped` functions
-        unsafe extern "C" fn wrapped<F>(
+        unsafe extern "C" fn wrapped<T, F>(
             c: *mut ffi::pa_context,
             info: *const ffi::pa_sink_info,
             eol: c_int,
             userdata: *mut c_void,
         ) where
-            F: Fn(&Context, *const SinkInfo, i32, *mut c_void),
+            F: Fn(&Context, *const SinkInfo, i32, &T),
         {
             let ctx = context::from_raw_ptr(c);
             let cb = MaybeUninit::<F>::uninit();
-            (*cb.as_ptr())(&ctx, info, eol, userdata);
+            (*cb.as_ptr())(&ctx, info, eol, &*userdata.cast::<T>());
             #[allow(clippy::forget_non_drop)]
             forget(ctx);
         }
@@ -277,128 +318,153 @@ impl Context {
             ffi::pa_context_get_sink_info_by_name(
                 self.raw_mut(),
                 name.into().unwrap_cstr(),
-                Some(wrapped::<CB>),
-                userdata
+                Some(wrapped::<T, CB>),
+                userdata.cast_mut().cast()
             )
         )
     }
 
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn get_sink_info_list<CB>(&self, _: CB, userdata: *mut c_void) -> Result<Operation>
+    /// # Safety
+    ///
+    /// `userdata` must stay valid until the operation completes or is cancelled.
+    pub unsafe fn get_sink_info_list<T, CB>(&self, _: CB, userdata: *const T) -> Result<Operation>
     where
-        CB: Fn(&Context, *const SinkInfo, i32, *mut c_void),
+        T: Sync,
+        CB: Fn(&Context, *const SinkInfo, i32, &T),
     {
         assert_eq!(::std::mem::size_of::<CB>(), 0);
 
         // See: A note about `wrapped` functions
-        unsafe extern "C" fn wrapped<F>(
+        unsafe extern "C" fn wrapped<T, F>(
             c: *mut ffi::pa_context,
             info: *const ffi::pa_sink_info,
             eol: c_int,
             userdata: *mut c_void,
         ) where
-            F: Fn(&Context, *const SinkInfo, i32, *mut c_void),
+            F: Fn(&Context, *const SinkInfo, i32, &T),
         {
             let ctx = context::from_raw_ptr(c);
             let cb = MaybeUninit::<F>::uninit();
-            (*cb.as_ptr())(&ctx, info, eol, userdata);
+            (*cb.as_ptr())(&ctx, info, eol, &*userdata.cast::<T>());
             #[allow(clippy::forget_non_drop)]
             forget(ctx);
         }
 
         op_or_err!(
             self,
-            ffi::pa_context_get_sink_info_list(self.raw_mut(), Some(wrapped::<CB>), userdata)
+            ffi::pa_context_get_sink_info_list(
+                self.raw_mut(),
+                Some(wrapped::<T, CB>),
+                userdata.cast_mut().cast()
+            )
         )
     }
 
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn get_sink_input_info<CB>(
+    /// # Safety
+    ///
+    /// `userdata` must stay valid until the operation completes or is cancelled.
+    pub unsafe fn get_sink_input_info<T, CB>(
         &self,
         idx: u32,
         _: CB,
-        userdata: *mut c_void,
+        userdata: *const T,
     ) -> Result<Operation>
     where
-        CB: Fn(&Context, *const SinkInputInfo, i32, *mut c_void),
+        T: Sync,
+        CB: Fn(&Context, *const SinkInputInfo, i32, &T),
     {
         assert_eq!(::std::mem::size_of::<CB>(), 0);
 
         // See: A note about `wrapped` functions
-        unsafe extern "C" fn wrapped<F>(
+        unsafe extern "C" fn wrapped<T, F>(
             c: *mut ffi::pa_context,
             info: *const ffi::pa_sink_input_info,
             eol: c_int,
             userdata: *mut c_void,
         ) where
-            F: Fn(&Context, *const SinkInputInfo, i32, *mut c_void),
+            F: Fn(&Context, *const SinkInputInfo, i32, &T),
         {
             let ctx = context::from_raw_ptr(c);
             let cb = MaybeUninit::<F>::uninit();
-            (*cb.as_ptr())(&ctx, info, eol, userdata);
+            (*cb.as_ptr())(&ctx, info, eol, &*userdata.cast::<T>());
             #[allow(clippy::forget_non_drop)]
             forget(ctx);
         }
 
         op_or_err!(
             self,
-            ffi::pa_context_get_sink_input_info(self.raw_mut(), idx, Some(wrapped::<CB>), userdata)
+            ffi::pa_context_get_sink_input_info(
+                self.raw_mut(),
+                idx,
+                Some(wrapped::<T, CB>),
+                userdata.cast_mut().cast()
+            )
         )
     }
 
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn get_source_info_list<CB>(&self, _: CB, userdata: *mut c_void) -> Result<Operation>
+    /// # Safety
+    ///
+    /// `userdata` must stay valid until the operation completes or is cancelled.
+    pub unsafe fn get_source_info_list<T, CB>(&self, _: CB, userdata: *const T) -> Result<Operation>
     where
-        CB: Fn(&Context, *const SourceInfo, i32, *mut c_void),
+        T: Sync,
+        CB: Fn(&Context, *const SourceInfo, i32, &T),
     {
         assert_eq!(::std::mem::size_of::<CB>(), 0);
 
         // See: A note about `wrapped` functions
-        unsafe extern "C" fn wrapped<F>(
+        unsafe extern "C" fn wrapped<T, F>(
             c: *mut ffi::pa_context,
             info: *const ffi::pa_source_info,
             eol: c_int,
             userdata: *mut c_void,
         ) where
-            F: Fn(&Context, *const SourceInfo, i32, *mut c_void),
+            F: Fn(&Context, *const SourceInfo, i32, &T),
         {
             let ctx = context::from_raw_ptr(c);
             let cb = MaybeUninit::<F>::uninit();
-            (*cb.as_ptr())(&ctx, info, eol, userdata);
+            (*cb.as_ptr())(&ctx, info, eol, &*userdata.cast::<T>());
             #[allow(clippy::forget_non_drop)]
             forget(ctx);
         }
 
         op_or_err!(
             self,
-            ffi::pa_context_get_source_info_list(self.raw_mut(), Some(wrapped::<CB>), userdata)
+            ffi::pa_context_get_source_info_list(
+                self.raw_mut(),
+                Some(wrapped::<T, CB>),
+                userdata.cast_mut().cast()
+            )
         )
     }
 
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn set_sink_input_volume<CB>(
+    /// # Safety
+    ///
+    /// `userdata` must stay valid until the operation completes or is cancelled.
+    pub unsafe fn set_sink_input_volume<T, CB>(
         &self,
         idx: u32,
         volume: &CVolume,
         _: CB,
-        userdata: *mut c_void,
+        userdata: *const T,
     ) -> Result<Operation>
     where
-        CB: Fn(&Context, i32, *mut c_void),
+        T: Sync,
+        CB: Fn(&Context, i32, &T),
     {
         assert_eq!(::std::mem::size_of::<CB>(), 0);
 
         // See: A note about `wrapped` functions
-        unsafe extern "C" fn wrapped<F>(
+        unsafe extern "C" fn wrapped<T, F>(
             c: *mut ffi::pa_context,
             success: c_int,
             userdata: *mut c_void,
         ) where
-            F: Fn(&Context, i32, *mut c_void),
+            F: Fn(&Context, i32, &T),
         {
             let ctx = context::from_raw_ptr(c);
             let cb = MaybeUninit::<F>::uninit();
-            (*cb.as_ptr())(&ctx, success, userdata);
+            (*cb.as_ptr())(&ctx, success, &*userdata.cast::<T>());
             #[allow(clippy::forget_non_drop)]
             forget(ctx);
         }
@@ -409,42 +475,50 @@ impl Context {
                 self.raw_mut(),
                 idx,
                 volume,
-                Some(wrapped::<CB>),
-                userdata
+                Some(wrapped::<T, CB>),
+                userdata.cast_mut().cast()
             )
         )
     }
 
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn subscribe<CB>(
+    /// # Safety
+    ///
+    /// `userdata` must stay valid until the operation completes or is cancelled.
+    pub unsafe fn subscribe<T, CB>(
         &self,
         m: SubscriptionMask,
         _: CB,
-        userdata: *mut c_void,
+        userdata: *const T,
     ) -> Result<Operation>
     where
-        CB: Fn(&Context, i32, *mut c_void),
+        T: Sync,
+        CB: Fn(&Context, i32, &T),
     {
         assert_eq!(::std::mem::size_of::<CB>(), 0);
 
         // See: A note about `wrapped` functions
-        unsafe extern "C" fn wrapped<F>(
+        unsafe extern "C" fn wrapped<T, F>(
             c: *mut ffi::pa_context,
             success: c_int,
             userdata: *mut c_void,
         ) where
-            F: Fn(&Context, i32, *mut c_void),
+            F: Fn(&Context, i32, &T),
         {
             let ctx = context::from_raw_ptr(c);
             let cb = MaybeUninit::<F>::uninit();
-            (*cb.as_ptr())(&ctx, success, userdata);
+            (*cb.as_ptr())(&ctx, success, &*userdata.cast::<T>());
             #[allow(clippy::forget_non_drop)]
             forget(ctx);
         }
 
         op_or_err!(
             self,
-            ffi::pa_context_subscribe(self.raw_mut(), m.into(), Some(wrapped::<CB>), userdata)
+            ffi::pa_context_subscribe(
+                self.raw_mut(),
+                m.into(),
+                Some(wrapped::<T, CB>),
+                userdata.cast_mut().cast()
+            )
         )
     }
 
@@ -454,33 +528,40 @@ impl Context {
         }
     }
 
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn set_subscribe_callback<CB>(&self, _: CB, userdata: *mut c_void)
+    /// # Safety
+    ///
+    /// `userdata` must stay valid until the callback is cleared.
+    pub unsafe fn set_subscribe_callback<T, CB>(&self, _: CB, userdata: *const T)
     where
-        CB: Fn(&Context, SubscriptionEvent, u32, *mut c_void),
+        T: Sync,
+        CB: Fn(&Context, SubscriptionEvent, u32, &T),
     {
         assert_eq!(::std::mem::size_of::<CB>(), 0);
 
         // See: A note about `wrapped` functions
-        unsafe extern "C" fn wrapped<F>(
+        unsafe extern "C" fn wrapped<T, F>(
             c: *mut ffi::pa_context,
             t: ffi::pa_subscription_event_type_t,
             idx: u32,
             userdata: *mut c_void,
         ) where
-            F: Fn(&Context, SubscriptionEvent, u32, *mut c_void),
+            F: Fn(&Context, SubscriptionEvent, u32, &T),
         {
             let ctx = context::from_raw_ptr(c);
             let event = SubscriptionEvent::try_from(t)
                 .expect("pa_context_subscribe_cb_t passed invalid pa_subscription_event_type_t");
             let cb = MaybeUninit::<F>::uninit();
-            (*cb.as_ptr())(&ctx, event, idx, userdata);
+            (*cb.as_ptr())(&ctx, event, idx, &*userdata.cast::<T>());
             #[allow(clippy::forget_non_drop)]
             forget(ctx);
         }
 
         unsafe {
-            ffi::pa_context_set_subscribe_callback(self.raw_mut(), Some(wrapped::<CB>), userdata);
+            ffi::pa_context_set_subscribe_callback(
+                self.raw_mut(),
+                Some(wrapped::<T, CB>),
+                userdata.cast_mut().cast(),
+            );
         }
     }
 }
