@@ -16,8 +16,10 @@ use ringbuf::{HeapCons, HeapProd, HeapRb as RingBuffer};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_long, c_void};
 use std::ptr;
+use std::rc::Rc;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use self::LinearInputBuffer::*;
 use self::RingBufferConsumer::*;
@@ -263,46 +265,48 @@ impl std::fmt::Debug for BufferManager {
     }
 }
 
+/// The `cubeb_stream` handle given to C. cubeb-backend turns every API call
+/// into a `&mut PulseStream`, so nothing PulseAudio callbacks can reach lives
+/// here: that state is in `StreamShared`, which is only ever accessed through
+/// shared references.
 #[repr(C)]
 #[derive(Debug)]
 pub struct PulseStream<'ctx> {
-    context: &'ctx PulseContext,
+    // cubeb's C API reads these two through its `cubeb_stream` header.
+    context: *mut ffi::cubeb,
     user_ptr: *mut c_void,
-    output_stream: Option<pulse::Stream>,
-    input_stream: Option<pulse::Stream>,
-    input_creation_denied: AtomicBool,
+    // Behind an `Rc` for the same reason as `PulseContext::shared`.
+    shared: Rc<StreamShared<'ctx>>,
+}
+
+/// Stream state shared between the caller's threads and PulseAudio callbacks
+/// on the mainloop thread.
+#[derive(Debug)]
+struct StreamShared<'ctx> {
+    context: &'ctx PulseContext,
+    handle: *mut ffi::cubeb_stream,
+    user_ptr: *mut c_void,
     data_callback: ffi::cubeb_data_callback,
     state_callback: ffi::cubeb_state_callback,
-    output_preroll_event: AtomicPtr<pa_defer_event>,
-    drain_timer: AtomicPtr<pa_time_event>,
+    output_stream: Option<pulse::Stream>,
+    input_stream: Option<pulse::Stream>,
     output_sample_spec: pulse::SampleSpec,
     input_sample_spec: pulse::SampleSpec,
-    // output frames count excluding pre-buffering
-    output_frame_count: AtomicUsize,
+    // Only touched by the read and write callbacks, which both run on the
+    // mainloop thread, so the lock is never contended.
+    input_buffer_manager: Option<Mutex<BufferManager>>,
+    state: AtomicU32,
+    input_creation_denied: AtomicBool,
     shutdown: AtomicBool,
     // f32 bits.
     volume: AtomicU32,
-    state: AtomicU32,
-    input_buffer_manager: Option<BufferManager>,
+    // output frames count excluding pre-buffering
+    output_frame_count: AtomicUsize,
+    output_preroll_event: AtomicPtr<pa_defer_event>,
+    drain_timer: AtomicPtr<pa_time_event>,
 }
 
 impl<'ctx> PulseStream<'ctx> {
-    fn cancel_output_preroll(&self) -> bool {
-        let _mainloop_lock = self.context.mainloop.lock_guard_if_needed();
-        let output_preroll_event = self
-            .output_preroll_event
-            .swap(ptr::null_mut(), Ordering::AcqRel);
-        if output_preroll_event.is_null() {
-            return false;
-        }
-
-        self.context
-            .mainloop
-            .get_api()
-            .defer_free(output_preroll_event);
-        true
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         context: &'ctx PulseContext,
@@ -317,16 +321,16 @@ impl<'ctx> PulseStream<'ctx> {
         user_ptr: *mut c_void,
     ) -> Result<Box<Self>> {
         fn check_error(s: &pulse::Stream, u: *mut c_void) {
-            let stm = unsafe { &mut *(u as *mut PulseStream) };
+            let stm = unsafe { &*(u as *const StreamShared) };
             if !s.get_state().is_good() {
                 cubeb_alog!("Calling error callback");
-                stm.state_change_callback(ffi::CUBEB_STATE_ERROR);
+                stm.change_state(ffi::CUBEB_STATE_ERROR);
             }
             stm.context.mainloop.signal();
         }
 
         fn check_input_error(s: &pulse::Stream, u: *mut c_void) {
-            let stm = unsafe { &mut *(u as *mut PulseStream) };
+            let stm = unsafe { &*(u as *const StreamShared) };
             // PulseAudio invokes this callback under the mainloop lock. Capture
             // errno here before another operation can replace the context error.
             if s.get_state() == pulse::StreamState::Failed {
@@ -355,7 +359,7 @@ impl<'ctx> PulseStream<'ctx> {
             }
 
             cubeb_alogv!("Input callback buffer size {}", nbytes);
-            let stm = unsafe { &mut *(u as *mut PulseStream) };
+            let stm = unsafe { &*(u as *const StreamShared) };
             if stm.shutdown.load(Ordering::Relaxed) {
                 return;
             }
@@ -369,17 +373,17 @@ impl<'ctx> PulseStream<'ctx> {
                     let read_frames = read_size / in_frame_size;
                     let read_samples = read_size / stm.input_sample_spec.sample_size();
 
-                    if stm.output_stream.is_some() {
+                    if let Some(ref input_buffer_manager) = stm.input_buffer_manager {
                         // duplex stream: push the input data to the ring buffer.
-                        stm.input_buffer_manager
-                            .as_mut()
+                        input_buffer_manager
+                            .lock()
                             .unwrap()
                             .push_input_data(read_data, read_samples);
                     } else {
                         // input/capture only operation. Call callback directly
                         let got = unsafe {
                             stm.data_callback.unwrap()(
-                                stm as *mut _ as *mut _,
+                                stm.handle,
                                 stm.user_ptr,
                                 read_data,
                                 ptr::null_mut(),
@@ -391,13 +395,7 @@ impl<'ctx> PulseStream<'ctx> {
                             let _ = s.cancel_write();
                             stm.shutdown.store(true, Ordering::Relaxed);
                             if got < 0 {
-                                unsafe {
-                                    stm.state_callback.unwrap()(
-                                        stm as *mut _ as *mut _,
-                                        stm.user_ptr,
-                                        ffi::CUBEB_STATE_ERROR,
-                                    );
-                                }
+                                stm.notify(ffi::CUBEB_STATE_ERROR);
                             }
                             break;
                         }
@@ -416,18 +414,16 @@ impl<'ctx> PulseStream<'ctx> {
 
         fn write_data(_: &pulse::Stream, nbytes: usize, u: *mut c_void) {
             cubeb_alogv!("Output callback to be written buffer size {}", nbytes);
-            let stm = unsafe { &mut *(u as *mut PulseStream) };
-            if stm.shutdown.load(Ordering::Relaxed)
-                || stm.state.load(Ordering::Relaxed) != ffi::CUBEB_STATE_STARTED
-            {
+            let stm = unsafe { &*(u as *const StreamShared) };
+            if stm.shutdown.load(Ordering::Relaxed) || stm.state() != ffi::CUBEB_STATE_STARTED {
                 return;
             }
 
             let nframes = nbytes / stm.output_sample_spec.frame_size();
             let first_callback = stm.output_frame_count.fetch_add(nframes, Ordering::SeqCst) == 0;
-            if stm.input_stream.is_some() {
+            if let Some(ref input_buffer_manager) = stm.input_buffer_manager {
                 let nsamples_input = nframes * stm.input_sample_spec.channels as usize;
-                let input_buffer_manager = stm.input_buffer_manager.as_mut().unwrap();
+                let mut input_buffer_manager = input_buffer_manager.lock().unwrap();
 
                 if first_callback {
                     let buffered_input_frames = input_buffer_manager.available_samples()
@@ -506,36 +502,52 @@ impl<'ctx> PulseStream<'ctx> {
         let input_buffer_manager = (input_stream.is_some() && output_stream.is_some()).then(|| {
             // A bit more room in case of output underrun.
             let buffer_size_bytes = 2 * latency_frames * input_sample_spec.frame_size() as u32;
-            BufferManager::new(buffer_size_bytes as usize, &input_sample_spec)
+            Mutex::new(BufferManager::new(
+                buffer_size_bytes as usize,
+                &input_sample_spec,
+            ))
         });
 
-        let mut stm = Box::new(PulseStream {
+        let mut stm = Box::<Self>::new_uninit();
+        let shared = Rc::new(StreamShared {
             context,
+            handle: stm.as_mut_ptr().cast(),
             user_ptr,
-            output_stream,
-            input_stream,
-            input_creation_denied: AtomicBool::new(false),
             data_callback,
             state_callback,
-            output_preroll_event: AtomicPtr::new(ptr::null_mut()),
-            drain_timer: AtomicPtr::new(ptr::null_mut()),
+            output_stream,
+            input_stream,
             output_sample_spec,
             input_sample_spec,
-            output_frame_count: AtomicUsize::new(0),
+            input_buffer_manager,
+            state: AtomicU32::new(ffi::CUBEB_STATE_ERROR),
+            input_creation_denied: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             volume: AtomicU32::new(PULSE_NO_GAIN.to_bits()),
-            state: AtomicU32::new(ffi::CUBEB_STATE_ERROR),
-            input_buffer_manager,
+            output_frame_count: AtomicUsize::new(0),
+            output_preroll_event: AtomicPtr::new(ptr::null_mut()),
+            drain_timer: AtomicPtr::new(ptr::null_mut()),
         });
+        let stm = Box::write(
+            stm,
+            PulseStream {
+                context: context as *const PulseContext as *mut ffi::cubeb,
+                user_ptr,
+                shared,
+            },
+        );
+        let shared = &*stm.shared;
 
         // Declared after `stm`, so on error it unlocks before `stm`'s Drop
         // locks again.
         let _mainloop_lock = context.mainloop.lock_guard();
 
-        let userdata: *mut c_void = stm.as_mut() as *mut _ as *mut _;
+        // PulseStream's Drop clears the callbacks registered below under the
+        // mainloop lock before `shared` is released.
+        let userdata = shared as *const StreamShared as *mut c_void;
 
         // Setup output stream
-        if let Some(ref s) = stm.output_stream {
+        if let Some(ref s) = shared.output_stream {
             s.set_state_callback(check_error, userdata);
             s.set_write_callback(write_data, userdata);
 
@@ -568,7 +580,7 @@ impl<'ctx> PulseStream<'ctx> {
         }
 
         // Set up input stream
-        if let Some(ref s) = stm.input_stream {
+        if let Some(ref s) = shared.input_stream {
             s.set_state_callback(check_input_error, userdata);
             s.set_read_callback(read_data, userdata);
 
@@ -599,16 +611,16 @@ impl<'ctx> PulseStream<'ctx> {
             }
         }
 
-        let r = if stm.wait_until_ready() {
+        let r = if shared.wait_until_ready() {
             /* force a timing update now, otherwise timing info does not become valid
             until some point after initialization has completed. */
-            stm.update_timing_info()
+            shared.update_timing_info()
         } else {
             false
         };
 
         if !r {
-            let error = if stm.input_creation_denied.load(Ordering::Relaxed) {
+            let error = if shared.input_creation_denied.load(Ordering::Relaxed) {
                 Error::PermissionDenied
             } else {
                 Error::Error
@@ -619,7 +631,7 @@ impl<'ctx> PulseStream<'ctx> {
 
         // TODO:
         if log_enabled() {
-            if let Some(ref output_stream) = stm.output_stream {
+            if let Some(ref output_stream) = shared.output_stream {
                 let output_att = output_stream.get_buffer_attr();
                 cubeb_log!(
                     "Output buffer attributes maxlength {}, tlength {}, \
@@ -632,7 +644,7 @@ impl<'ctx> PulseStream<'ctx> {
                 );
             }
 
-            if let Some(ref input_stream) = stm.input_stream {
+            if let Some(ref input_stream) = shared.input_stream {
                 let input_att = input_stream.get_buffer_attr();
                 cubeb_log!(
                     "Input buffer attributes maxlength {}, tlength {}, \
@@ -652,31 +664,44 @@ impl<'ctx> PulseStream<'ctx> {
 
 impl Drop for PulseStream<'_> {
     fn drop(&mut self) {
+        let shared = &*self.shared;
         {
-            let _mainloop_lock = self.context.mainloop.lock_guard();
-            self.shutdown.store(true, Ordering::Relaxed);
-            self.cancel_output_preroll();
+            let _mainloop_lock = shared.context.mainloop.lock_guard();
+            shared.shutdown.store(true, Ordering::Relaxed);
+            shared.cancel_output_preroll();
         }
 
-        self.cork(CorkState::cork());
+        shared.cork(CorkState::cork());
 
-        let _mainloop_lock = self.context.mainloop.lock_guard();
-        if let Some(stm) = self.output_stream.take() {
-            let drain_timer = self.drain_timer.load(Ordering::Acquire);
-            if !drain_timer.is_null() {
-                /* there's no pa_rttime_free, so use this instead. */
-                self.context.mainloop.get_api().time_free(drain_timer);
-            }
+        // Detach everything PulseAudio could still call with `shared`, so it
+        // can be released after this.
+        let _mainloop_lock = shared.context.mainloop.lock_guard();
+        let drain_timer = shared.drain_timer.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !drain_timer.is_null() {
+            /* there's no pa_rttime_free, so use this instead. */
+            shared.context.mainloop.get_api().time_free(drain_timer);
+        }
+        if let Some(ref stm) = shared.output_stream {
             stm.clear_state_callback();
             stm.clear_write_callback();
             let _ = stm.disconnect();
-            stm.unref();
         }
-
-        if let Some(stm) = self.input_stream.take() {
+        if let Some(ref stm) = shared.input_stream {
             stm.clear_state_callback();
             stm.clear_read_callback();
             let _ = stm.disconnect();
+        }
+    }
+}
+
+impl Drop for StreamShared<'_> {
+    fn drop(&mut self) {
+        // PulseStream's Drop has detached every callback.
+        let _mainloop_lock = self.context.mainloop.lock_guard();
+        for stm in [self.output_stream.take(), self.input_stream.take()]
+            .into_iter()
+            .flatten()
+        {
             stm.unref();
         }
     }
@@ -685,7 +710,7 @@ impl Drop for PulseStream<'_> {
 impl StreamOps for PulseStream<'_> {
     fn start(&mut self) -> Result<()> {
         fn output_preroll(a: &pulse::MainloopApi, e: *mut pa_defer_event, u: *mut c_void) {
-            let stm = unsafe { &mut *(u as *mut PulseStream) };
+            let stm = unsafe { &*(u as *const StreamShared) };
             let output_preroll_event = stm
                 .output_preroll_event
                 .swap(ptr::null_mut(), Ordering::AcqRel);
@@ -702,34 +727,41 @@ impl StreamOps for PulseStream<'_> {
             a.defer_free(e);
         }
 
+        let shared = &*self.shared;
         // Restarting a stream that is still draining is a cubeb API contract
         // violation: the pending drain_timer holds a pointer to this stream,
         // and re-prerolling would arm a second timer and leak the first.
-        if !self.drain_timer.load(Ordering::Acquire).is_null() {
+        if !shared.drain_timer.load(Ordering::Acquire).is_null() {
             cubeb_log!("Rejecting start() on a draining stream");
             return Err(Error::Error);
         }
-        self.shutdown.store(false, Ordering::Relaxed);
-        self.cork(CorkState::uncork() | CorkState::notify());
+        shared.shutdown.store(false, Ordering::Relaxed);
+        shared.cork(CorkState::uncork() | CorkState::notify());
 
-        if self.output_stream.is_some() {
+        if shared.output_stream.is_some() {
             /* When doing output-only or duplex, we need to manually call user cb once in order to
              * make things roll. This is done via a defer event in order to execute it from PA
              * server thread. */
-            let _mainloop_lock = self.context.mainloop.lock_guard();
+            let _mainloop_lock = shared.context.mainloop.lock_guard();
             // Repeated starts can share a queued preroll. Check under the mainloop
             // lock so it cannot run between this check and scheduling, and never
             // overwrite an event that stop() or destroy() still needs to cancel.
-            if !self.output_preroll_event.load(Ordering::Acquire).is_null() {
+            if !shared
+                .output_preroll_event
+                .load(Ordering::Acquire)
+                .is_null()
+            {
                 return Ok(());
             }
-            let output_preroll_event = self
+            // stop() and Drop cancel the event before `shared` is released.
+            let output_preroll_event = shared
                 .context
                 .mainloop
                 .get_api()
-                .defer_new(output_preroll, self as *const _ as *mut _);
+                .defer_new(output_preroll, shared as *const StreamShared as *mut c_void);
             assert!(!output_preroll_event.is_null());
-            self.output_preroll_event
+            shared
+                .output_preroll_event
                 .store(output_preroll_event, Ordering::Release);
         }
 
@@ -737,38 +769,40 @@ impl StreamOps for PulseStream<'_> {
     }
 
     fn stop(&mut self) -> Result<()> {
+        let shared = &*self.shared;
         {
-            let _mainloop_lock = self.context.mainloop.lock_guard();
-            self.shutdown.store(true, Ordering::Relaxed);
-            if self.cancel_output_preroll() {
+            let _mainloop_lock = shared.context.mainloop.lock_guard();
+            shared.shutdown.store(true, Ordering::Relaxed);
+            if shared.cancel_output_preroll() {
                 cubeb_log!("Stream stop: cancelling output preroll");
             }
             // Cancel any pending drain timer rather than blocking until it
             // fires, matching destroy() and other backends' behaviour.
-            let drain_timer = self.drain_timer.load(Ordering::Acquire);
+            let drain_timer = shared.drain_timer.load(Ordering::Acquire);
             if !drain_timer.is_null() {
                 cubeb_log!("Stream stop: cancelling drain timer");
-                self.context.mainloop.get_api().time_free(drain_timer);
-                self.drain_timer.store(ptr::null_mut(), Ordering::Release);
+                shared.context.mainloop.get_api().time_free(drain_timer);
+                shared.drain_timer.store(ptr::null_mut(), Ordering::Release);
             }
         }
-        self.cork(CorkState::cork() | CorkState::notify());
+        shared.cork(CorkState::cork() | CorkState::notify());
 
         Ok(())
     }
 
     fn position(&mut self) -> Result<u64> {
-        let _mainloop_lock = self.context.mainloop.lock_guard_if_needed();
+        let shared = &*self.shared;
+        let _mainloop_lock = shared.context.mainloop.lock_guard_if_needed();
 
-        let Some(stm) = self.output_stream.as_ref() else {
+        let Some(stm) = shared.output_stream.as_ref() else {
             cubeb_log!("Calling position() on an input-only stream");
             return Err(Error::Error);
         };
 
         match stm.get_time() {
             Ok(r_usec) => {
-                let bytes = USecExt::to_bytes(r_usec, &self.output_sample_spec);
-                Ok((bytes / self.output_sample_spec.frame_size()) as u64)
+                let bytes = USecExt::to_bytes(r_usec, &shared.output_sample_spec);
+                Ok((bytes / shared.output_sample_spec.frame_size()) as u64)
             }
             Err(_) => {
                 cubeb_log!("Error: stm.get_time failed");
@@ -778,16 +812,17 @@ impl StreamOps for PulseStream<'_> {
     }
 
     fn latency(&mut self) -> Result<u32> {
-        let _mainloop_lock = self.context.mainloop.lock_guard_if_needed();
+        let shared = &*self.shared;
+        let _mainloop_lock = shared.context.mainloop.lock_guard_if_needed();
 
-        match self.output_stream {
+        match shared.output_stream {
             None => {
                 cubeb_log!("Error: calling latency() on an input-only stream");
                 Err(Error::Error)
             }
             Some(ref stm) => match stm.get_latency() {
                 Ok(StreamLatency::Positive(r_usec)) => {
-                    let latency = (r_usec * pa_usec_t::from(self.output_sample_spec.rate)
+                    let latency = (r_usec * pa_usec_t::from(shared.output_sample_spec.rate)
                         / PA_USEC_PER_SEC) as u32;
                     Ok(latency)
                 }
@@ -803,16 +838,17 @@ impl StreamOps for PulseStream<'_> {
     }
 
     fn input_latency(&mut self) -> Result<u32> {
-        let _mainloop_lock = self.context.mainloop.lock_guard_if_needed();
+        let shared = &*self.shared;
+        let _mainloop_lock = shared.context.mainloop.lock_guard_if_needed();
 
-        match self.input_stream {
+        match shared.input_stream {
             None => {
                 cubeb_log!("Error: calling input_latency() on an output-only stream");
                 Err(Error::Error)
             }
             Some(ref stm) => match stm.get_latency() {
                 Ok(StreamLatency::Positive(w_usec)) => {
-                    let latency = (w_usec * pa_usec_t::from(self.input_sample_spec.rate)
+                    let latency = (w_usec * pa_usec_t::from(shared.input_sample_spec.rate)
                         / PA_USEC_PER_SEC) as u32;
                     Ok(latency)
                 }
@@ -828,38 +864,32 @@ impl StreamOps for PulseStream<'_> {
     }
 
     fn set_volume(&mut self, volume: f32) -> Result<()> {
-        match self.output_stream {
+        let shared = &*self.shared;
+        match shared.output_stream {
             None => {
                 cubeb_log!("Error: can't set volume on an input-only stream");
                 Err(Error::Error)
             }
             Some(_) => {
-                if self.context.context.is_some() {
-                    let _mainloop_lock = self.context.mainloop.lock_guard();
-                    self.volume.store(volume.to_bits(), Ordering::Relaxed);
-                    Ok(())
-                } else {
-                    cubeb_log!("Error: set_volume: no context?");
-                    Err(Error::Error)
-                }
+                shared.volume.store(volume.to_bits(), Ordering::Relaxed);
+                Ok(())
             }
         }
     }
 
     fn set_name(&mut self, name: &CStr) -> Result<()> {
-        match self.output_stream {
+        let shared = &*self.shared;
+        match shared.output_stream {
             None => {
                 cubeb_log!("Error: can't set the name on a input-only stream.");
                 Err(Error::Error)
             }
             Some(ref stm) => {
-                let _mainloop_lock = self.context.mainloop.lock_guard();
-                if let Ok(o) = stm.set_name(
-                    name,
-                    stream_success,
-                    &self.context.mainloop as *const _ as *mut _,
-                ) {
-                    self.context
+                let mainloop = &shared.context.mainloop;
+                let _mainloop_lock = mainloop.lock_guard();
+                if let Ok(o) = stm.set_name(name, stream_success, mainloop as *const _ as *mut _) {
+                    shared
+                        .context
                         .operation_wait(|| stm.get_state().is_good(), &o);
                 }
                 Ok(())
@@ -868,12 +898,13 @@ impl StreamOps for PulseStream<'_> {
     }
 
     fn current_device(&mut self) -> Result<&DeviceRef> {
-        if self.context.version_0_9_8 {
-            let _mainloop_lock = self.context.mainloop.lock_guard_if_needed();
+        let shared = &*self.shared;
+        if shared.context.version_0_9_8 {
+            let _mainloop_lock = shared.context.mainloop.lock_guard_if_needed();
 
             let mut dev: Box<Device> = Box::new(Device(Default::default()));
 
-            if let Some(ref stm) = self.input_stream {
+            if let Some(ref stm) = shared.input_stream {
                 dev.0.input_name = match stm.get_device_name() {
                     Ok(name) => name.to_owned().into_raw(),
                     Err(_) => {
@@ -883,7 +914,7 @@ impl StreamOps for PulseStream<'_> {
                 }
             }
 
-            if let Some(ref stm) = self.output_stream {
+            if let Some(ref stm) = shared.output_stream {
                 dev.0.output_name = match stm.get_device_name() {
                     Ok(name) => name.to_owned().into_raw(),
                     Err(_) => {
@@ -1013,8 +1044,39 @@ impl PulseStream<'_> {
             Some(stm) => Ok(stm),
         }
     }
+}
 
-    pub fn cork_stream(&self, stream: Option<&pulse::Stream>, state: CorkState) {
+impl StreamShared<'_> {
+    fn state(&self) -> ffi::cubeb_state {
+        self.state.load(Ordering::Relaxed)
+    }
+
+    fn change_state(&self, state: ffi::cubeb_state) {
+        self.state.store(state, Ordering::Relaxed);
+        self.notify(state);
+    }
+
+    fn notify(&self, state: ffi::cubeb_state) {
+        unsafe { self.state_callback.unwrap()(self.handle, self.user_ptr, state) };
+    }
+
+    fn cancel_output_preroll(&self) -> bool {
+        let _mainloop_lock = self.context.mainloop.lock_guard_if_needed();
+        let output_preroll_event = self
+            .output_preroll_event
+            .swap(ptr::null_mut(), Ordering::AcqRel);
+        if output_preroll_event.is_null() {
+            return false;
+        }
+
+        self.context
+            .mainloop
+            .get_api()
+            .defer_free(output_preroll_event);
+        true
+    }
+
+    fn cork_stream(&self, stream: Option<&pulse::Stream>, state: CorkState) {
         if let Some(stm) = stream {
             if let Ok(o) = stm.cork(
                 state.is_cork() as i32,
@@ -1027,7 +1089,7 @@ impl PulseStream<'_> {
         }
     }
 
-    fn cork(&mut self, state: CorkState) {
+    fn cork(&self, state: CorkState) {
         {
             let _mainloop_lock = self.context.mainloop.lock_guard();
             self.cork_stream(self.output_stream.as_ref(), state);
@@ -1035,7 +1097,7 @@ impl PulseStream<'_> {
         }
 
         if state.is_notify() {
-            self.state_change_callback(if state.is_cork() {
+            self.change_state(if state.is_cork() {
                 ffi::CUBEB_STATE_STOPPED
             } else {
                 ffi::CUBEB_STATE_STARTED
@@ -1073,17 +1135,6 @@ impl PulseStream<'_> {
         r
     }
 
-    pub fn state_change_callback(&mut self, s: ffi::cubeb_state) {
-        self.state.store(s, Ordering::Relaxed);
-        unsafe {
-            (self.state_callback.unwrap())(
-                self as *mut PulseStream as *mut ffi::cubeb_stream,
-                self.user_ptr,
-                s,
-            )
-        };
-    }
-
     fn wait_until_ready(&self) -> bool {
         // A failing context fails its streams too, so their state is enough.
         let wait_until_io_stream_ready = |stm: &pulse::Stream| loop {
@@ -1109,18 +1160,18 @@ impl PulseStream<'_> {
     }
 
     #[allow(clippy::cognitive_complexity)]
-    fn trigger_user_callback(&mut self, input_data: *const c_void, nbytes: usize) {
+    fn trigger_user_callback(&self, input_data: *const c_void, nbytes: usize) {
         fn drained_cb(
             a: &pulse::MainloopApi,
             e: *mut pa_time_event,
             _tv: &pulse::TimeVal,
             u: *mut c_void,
         ) {
+            let stm = unsafe { &*(u as *const StreamShared) };
             cubeb_logv!("Drain finished callback.");
-            let stm = unsafe { &mut *(u as *mut PulseStream) };
             let drain_timer = stm.drain_timer.load(Ordering::Acquire);
             debug_assert_eq!(drain_timer, e);
-            stm.state_change_callback(ffi::CUBEB_STATE_DRAINED);
+            stm.change_state(ffi::CUBEB_STATE_DRAINED);
             /* there's no pa_rttime_free, so use this instead. */
             a.time_free(drain_timer);
             stm.drain_timer.store(ptr::null_mut(), Ordering::Release);
@@ -1152,7 +1203,7 @@ impl PulseStream<'_> {
                         #[allow(clippy::unnecessary_cast)]
                         let mut got = unsafe {
                             self.data_callback.unwrap()(
-                                self as *const _ as *mut _,
+                                self.handle,
                                 self.user_ptr,
                                 read_ptr as *const _ as *mut _,
                                 buffer,
@@ -1162,13 +1213,7 @@ impl PulseStream<'_> {
                         if got < 0 {
                             let _ = stm.cancel_write();
                             self.shutdown.store(true, Ordering::Relaxed);
-                            unsafe {
-                                self.state_callback.unwrap()(
-                                    self as *const _ as *mut _,
-                                    self.user_ptr,
-                                    ffi::CUBEB_STATE_ERROR,
-                                );
-                            }
+                            self.notify(ffi::CUBEB_STATE_ERROR);
                             return;
                         }
                         assert!(
@@ -1261,16 +1306,15 @@ impl PulseStream<'_> {
                                 self.drain_timer.load(Ordering::Acquire).is_null(),
                                 "drain timer already armed; stream restarted while draining"
                             );
-                            let stream_ptr = self as *const _ as *mut _;
-                            if let Some(ref context) = self.context.context {
-                                self.drain_timer.store(
-                                    context.rttime_new(
-                                        pulse::rtclock_now() + 2 * latency,
-                                        drained_cb,
-                                        stream_ptr,
-                                    ),
-                                    Ordering::Release,
+                            if let Some(context) = stm.get_context() {
+                                // stop() and Drop free the timer before
+                                // `self` is released.
+                                let drain_timer = context.rttime_new(
+                                    pulse::rtclock_now() + 2 * latency,
+                                    drained_cb,
+                                    self as *const StreamShared as *mut c_void,
                                 );
+                                self.drain_timer.store(drain_timer, Ordering::Release);
                             }
                             self.shutdown.store(true, Ordering::Relaxed);
                             return;
