@@ -928,8 +928,7 @@ impl StreamOps for PulseStream<'_> {
         &mut self,
         _: ffi::cubeb_device_changed_callback,
     ) -> Result<()> {
-        cubeb_log!("Error: register_device_change_callback unimplemented");
-        Err(Error::Error)
+        Err(Error::NotSupported)
     }
 }
 

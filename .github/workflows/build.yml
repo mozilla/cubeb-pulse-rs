@@ -42,3 +42,42 @@ jobs:
       shell: bash
       run: rustup run ${{ matrix.rust }} cargo test --all
 
+  # The unit tests above never talk to a sound server. Build cubeb with this
+  # backend and run cubeb's test suite against a running PulseAudio instead.
+  cubeb-tests:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        type: [Debug, Release]
+
+    steps:
+    - name: Check out cubeb
+      uses: actions/checkout@v4
+      with:
+        repository: mozilla/cubeb
+        path: cubeb
+
+    - name: Check out cubeb's test dependencies
+      run: git -C cubeb submodule update --init googletest cmake/sanitizers-cmake
+
+    - name: Check out cubeb-pulse-rs
+      uses: actions/checkout@v4
+      with:
+        path: cubeb/src/cubeb-pulse-rs
+
+    - name: Install Dependencies
+      run: sudo apt-get update && sudo apt-get install libpulse-dev pulseaudio
+
+    - name: Start Sound Server
+      run: pulseaudio -D --start --exit-idle-time=-1
+
+    - name: Configure CMake
+      run: cmake -S cubeb -B build -DCMAKE_BUILD_TYPE=${{ matrix.type }} -DBUILD_RUST_LIBS=ON
+
+    - name: Build
+      run: cmake --build build
+
+    - name: Test
+      run: (cd build && CUBEB_BACKEND=pulse-rust ctest -V)
+
