@@ -285,8 +285,8 @@ pub struct PulseStream<'ctx> {
 #[derive(Debug)]
 struct StreamShared<'ctx> {
     context: &'ctx ContextShared,
-    handle: *mut ffi::cubeb_stream,
-    user_ptr: *mut c_void,
+    handle: OpaquePtr<ffi::cubeb_stream>,
+    user_ptr: OpaquePtr<c_void>,
     data_callback: ffi::cubeb_data_callback,
     state_callback: ffi::cubeb_state_callback,
     output_stream: Option<pulse::Stream>,
@@ -384,8 +384,8 @@ impl<'ctx> PulseStream<'ctx> {
                         // input/capture only operation. Call callback directly
                         let got = unsafe {
                             stm.data_callback.unwrap()(
-                                stm.handle,
-                                stm.user_ptr,
+                                stm.handle.0,
+                                stm.user_ptr.0,
                                 read_data,
                                 ptr::null_mut(),
                                 read_frames as c_long,
@@ -513,8 +513,8 @@ impl<'ctx> PulseStream<'ctx> {
         let mut stm = Box::<Self>::new_uninit();
         let shared = Rc::new(StreamShared {
             context,
-            handle: stm.as_mut_ptr().cast(),
-            user_ptr,
+            handle: OpaquePtr(stm.as_mut_ptr().cast()),
+            user_ptr: OpaquePtr(user_ptr),
             data_callback,
             state_callback,
             output_stream,
@@ -533,7 +533,7 @@ impl<'ctx> PulseStream<'ctx> {
         let stm = Box::write(
             stm,
             PulseStream {
-                context: context.handle,
+                context: context.handle.0,
                 user_ptr,
                 shared,
             },
@@ -1059,7 +1059,7 @@ impl StreamShared<'_> {
     }
 
     fn notify(&self, state: ffi::cubeb_state) {
-        unsafe { self.state_callback.unwrap()(self.handle, self.user_ptr, state) };
+        unsafe { self.state_callback.unwrap()(self.handle.0, self.user_ptr.0, state) };
     }
 
     fn cancel_output_preroll(&self) -> bool {
@@ -1205,8 +1205,8 @@ impl StreamShared<'_> {
                         #[allow(clippy::unnecessary_cast)]
                         let mut got = unsafe {
                             self.data_callback.unwrap()(
-                                self.handle,
-                                self.user_ptr,
+                                self.handle.0,
+                                self.user_ptr.0,
                                 read_ptr as *const _ as *mut _,
                                 buffer,
                                 (size / frame_size) as c_long,

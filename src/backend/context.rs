@@ -49,26 +49,17 @@ pub struct PulseContext {
     _libpulse: LibLoader,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct CollectionChanged {
     callback: ffi::cubeb_device_collection_changed_callback,
-    user_ptr: *mut c_void,
-}
-
-impl Default for CollectionChanged {
-    fn default() -> Self {
-        CollectionChanged {
-            callback: None,
-            user_ptr: ptr::null_mut(),
-        }
-    }
+    user_ptr: OpaquePtr<c_void>,
 }
 
 /// Context state that PulseAudio callbacks and streams use, on the mainloop
 /// thread and on the caller's threads.
 #[derive(Debug)]
 pub(super) struct ContextShared {
-    pub(super) handle: *mut ffi::cubeb,
+    pub(super) handle: OpaquePtr<ffi::cubeb>,
     pub(super) mainloop: pulse::ThreadedMainloop,
     pub(super) context_name: Option<CString>,
     pub(super) version_0_9_8: bool,
@@ -82,7 +73,7 @@ pub(super) struct ContextShared {
 }
 
 impl ContextShared {
-    fn new(handle: *mut ffi::cubeb, context_name: Option<CString>) -> Self {
+    fn new(handle: OpaquePtr<ffi::cubeb>, context_name: Option<CString>) -> Self {
         let version_str = unsafe { CStr::from_ptr(pulse::library_version()) };
         let version = semver::Version::parse(&version_str.to_string_lossy()).ok();
         let at_least = |v| {
@@ -123,7 +114,7 @@ impl ContextShared {
         // Copy out so the callback can re-register without deadlocking.
         let CollectionChanged { callback, user_ptr } = *which.lock().unwrap();
         if let Some(callback) = callback {
-            unsafe { callback(self.handle, user_ptr) };
+            unsafe { callback(self.handle.0, user_ptr.0) };
         }
     }
 
@@ -274,7 +265,7 @@ impl PulseContext {
         };
 
         let mut ctx = Box::<Self>::new_uninit();
-        let shared = Rc::new(ContextShared::new(ctx.as_mut_ptr().cast(), name));
+        let shared = Rc::new(ContextShared::new(OpaquePtr(ctx.as_mut_ptr().cast()), name));
         Ok(Box::write(
             ctx,
             PulseContext {
@@ -607,7 +598,7 @@ impl ContextOps for PulseContext {
         let shared = &*self.shared;
         let new = CollectionChanged {
             callback: cb,
-            user_ptr,
+            user_ptr: OpaquePtr(user_ptr),
         };
         let old_input = *shared.input_collection_changed.lock().unwrap();
         let old_output = *shared.output_collection_changed.lock().unwrap();
