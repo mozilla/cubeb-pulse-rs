@@ -7,9 +7,14 @@ use crate::mainloop_api;
 use crate::ErrorCode;
 use crate::Result;
 use mainloop_api::MainloopApi;
+use std::marker::PhantomData;
 
 #[derive(Debug)]
 pub struct ThreadedMainloop(*mut ffi::pa_threaded_mainloop);
+
+// pa_threaded_mainloop's lock, wait and signal functions exist to be called
+// from several threads.
+unsafe impl Sync for ThreadedMainloop {}
 
 #[derive(Debug)]
 #[must_use = "the mainloop guard unlocks on drop"]
@@ -32,6 +37,8 @@ pub struct ThreadedMainloop(*mut ffi::pa_threaded_mainloop);
 pub struct MainloopLockGuard<'a> {
     mainloop: &'a ThreadedMainloop,
     locked: bool,
+    // The lock must be released by the thread that took it.
+    _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for MainloopLockGuard<'_> {
@@ -93,6 +100,7 @@ impl ThreadedMainloop {
         MainloopLockGuard {
             mainloop: self,
             locked: true,
+            _not_send: PhantomData,
         }
     }
 
@@ -104,6 +112,7 @@ impl ThreadedMainloop {
         MainloopLockGuard {
             mainloop: self,
             locked,
+            _not_send: PhantomData,
         }
     }
 
