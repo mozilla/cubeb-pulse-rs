@@ -451,24 +451,10 @@ impl<'ctx> PulseStream<'ctx> {
             }
         }
 
-        let mut stm = Box::new(PulseStream {
-            context,
-            output_stream: None,
-            input_stream: None,
-            input_creation_denied: AtomicBool::new(false),
-            data_callback,
-            state_callback,
-            user_ptr,
-            output_preroll_event: AtomicPtr::new(ptr::null_mut()),
-            drain_timer: AtomicPtr::new(ptr::null_mut()),
-            output_sample_spec: pulse::SampleSpec::default(),
-            input_sample_spec: pulse::SampleSpec::default(),
-            output_frame_count: AtomicUsize::new(0),
-            shutdown: AtomicBool::new(false),
-            volume: AtomicU32::new(PULSE_NO_GAIN.to_bits()),
-            state: AtomicU32::new(ffi::CUBEB_STATE_ERROR),
-            input_buffer_manager: None,
-        });
+        let pa_context = context
+            .context
+            .as_ref()
+            .expect("stream_init initializes the context");
 
         // Stable, versioned module-stream-restore.id for this application's
         // playback streams, so PulseAudio keys the remembered volume on a
@@ -477,170 +463,186 @@ impl<'ctx> PulseStream<'ctx> {
         // With no application name, set nothing and let PulseAudio use its
         // default keying rather than inventing an identity that would make
         // unrelated nameless clients share one entry.
-        let restore_id = stm.context.context_name.as_ref().and_then(|n| {
+        let restore_id = context.context_name.as_ref().and_then(|n| {
             let mut id = b"cubeb-output-v1:".to_vec();
             id.extend_from_slice(n.to_bytes());
             CString::new(id).ok()
         });
 
-        if let Some(ref context) = stm.context.context {
-            let _mainloop_lock = stm.context.mainloop.lock_guard();
-
-            // Setup output stream
-            if let Some(stream_params) = output_stream_params {
-                match PulseStream::stream_init(
-                    context,
-                    stream_params,
-                    stream_name,
-                    restore_id.as_deref(),
-                ) {
-                    Ok(s) => {
-                        stm.output_sample_spec = *s.get_sample_spec();
-
-                        s.set_state_callback(check_error, stm.as_mut() as *mut _ as *mut _);
-                        s.set_write_callback(write_data, stm.as_mut() as *mut _ as *mut _);
-
-                        let buffer_size_bytes =
-                            latency_frames * stm.output_sample_spec.frame_size() as u32;
-
-                        let battr = pa_buffer_attr {
-                            maxlength: u32::MAX,
-                            prebuf: u32::MAX,
-                            fragsize: u32::MAX,
-                            tlength: buffer_size_bytes * 2,
-                            minreq: buffer_size_bytes / 4,
-                        };
-                        let device_name = super::try_cstr_from(output_device as *const _);
-                        let mut stream_flags = pulse::StreamFlags::AUTO_TIMING_UPDATE
-                            | pulse::StreamFlags::INTERPOLATE_TIMING
-                            | pulse::StreamFlags::START_CORKED
-                            | pulse::StreamFlags::ADJUST_LATENCY;
-                        if device_name.is_some()
-                            || stream_params
-                                .prefs()
-                                .contains(StreamPrefs::DISABLE_DEVICE_SWITCHING)
-                        {
-                            stream_flags |= pulse::StreamFlags::DONT_MOVE;
-                        }
-                        let connect_result =
-                            s.connect_playback(device_name, &battr, stream_flags, None, None);
-                        // Set output_stream before checking connect_result so
-                        // Drop can clean up the stream on error.
-                        stm.output_stream = Some(s);
-                        if let Err(e) = connect_result {
-                            cubeb_log!("Output stream connect error: {}", e);
-                            return Err(Error::Error);
-                        }
+        let (output_stream, input_stream) = {
+            let _mainloop_lock = context.mainloop.lock_guard();
+            let output_stream = output_stream_params
+                .map(|params| {
+                    PulseStream::stream_init(pa_context, params, stream_name, restore_id.as_deref())
+                })
+                .transpose()
+                .inspect_err(|_| {
+                    cubeb_log!("Output stream initialization error");
+                })?;
+            let input_stream = match input_stream_params
+                .map(|params| PulseStream::stream_init(pa_context, params, stream_name, None))
+                .transpose()
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    cubeb_log!("Input stream initialization error");
+                    if let Some(s) = output_stream {
+                        s.unref();
                     }
-                    Err(e) => {
-                        cubeb_log!("Output stream initialization error");
-                        return Err(e);
-                    }
+                    return Err(e);
                 }
-            }
-
-            // Set up input stream
-            if let Some(stream_params) = input_stream_params {
-                match PulseStream::stream_init(context, stream_params, stream_name, None) {
-                    Ok(s) => {
-                        stm.input_sample_spec = *s.get_sample_spec();
-
-                        s.set_state_callback(check_input_error, stm.as_mut() as *mut _ as *mut _);
-                        s.set_read_callback(read_data, stm.as_mut() as *mut _ as *mut _);
-
-                        let buffer_size_bytes =
-                            latency_frames * stm.input_sample_spec.frame_size() as u32;
-                        let battr = pa_buffer_attr {
-                            maxlength: u32::MAX,
-                            prebuf: u32::MAX,
-                            fragsize: buffer_size_bytes,
-                            tlength: buffer_size_bytes,
-                            minreq: buffer_size_bytes,
-                        };
-                        let device_name = super::try_cstr_from(input_device as *const _);
-                        let mut stream_flags = pulse::StreamFlags::AUTO_TIMING_UPDATE
-                            | pulse::StreamFlags::INTERPOLATE_TIMING
-                            | pulse::StreamFlags::START_CORKED
-                            | pulse::StreamFlags::ADJUST_LATENCY;
-                        if device_name.is_some()
-                            || stream_params
-                                .prefs()
-                                .contains(StreamPrefs::DISABLE_DEVICE_SWITCHING)
-                        {
-                            stream_flags |= pulse::StreamFlags::DONT_MOVE;
-                        }
-                        let connect_result = s.connect_record(device_name, &battr, stream_flags);
-                        // Set input_stream before checking connect_result so
-                        // Drop can clean up the stream on error.
-                        stm.input_stream = Some(s);
-                        if let Err(e) = connect_result {
-                            cubeb_log!("Input stream connect error: {}", e);
-                            return Err(Error::Error);
-                        }
-                    }
-                    Err(e) => {
-                        cubeb_log!("Input stream initialization error");
-                        return Err(e);
-                    }
-                }
-            }
-
-            // Duplex, set up the ringbuffer
-            if input_stream_params.is_some() && output_stream_params.is_some() {
-                // A bit more room in case of output underrun.
-                let buffer_size_bytes =
-                    2 * latency_frames * stm.input_sample_spec.frame_size() as u32;
-                stm.input_buffer_manager = Some(BufferManager::new(
-                    buffer_size_bytes as usize,
-                    &stm.input_sample_spec,
-                ))
-            }
-
-            let r = if stm.wait_until_ready() {
-                /* force a timing update now, otherwise timing info does not become valid
-                until some point after initialization has completed. */
-                stm.update_timing_info()
-            } else {
-                false
             };
+            (output_stream, input_stream)
+        };
 
-            if !r {
-                let error = if stm.input_creation_denied.load(Ordering::Relaxed) {
-                    Error::PermissionDenied
-                } else {
-                    Error::Error
-                };
-                cubeb_log!("Error while waiting for the stream to be ready");
-                return Err(error);
+        let output_sample_spec = output_stream
+            .as_ref()
+            .map_or_else(Default::default, |s| *s.get_sample_spec());
+        let input_sample_spec = input_stream
+            .as_ref()
+            .map_or_else(Default::default, |s| *s.get_sample_spec());
+
+        // Duplex, set up the ringbuffer
+        let input_buffer_manager = (input_stream.is_some() && output_stream.is_some()).then(|| {
+            // A bit more room in case of output underrun.
+            let buffer_size_bytes = 2 * latency_frames * input_sample_spec.frame_size() as u32;
+            BufferManager::new(buffer_size_bytes as usize, &input_sample_spec)
+        });
+
+        let mut stm = Box::new(PulseStream {
+            context,
+            user_ptr,
+            output_stream,
+            input_stream,
+            input_creation_denied: AtomicBool::new(false),
+            data_callback,
+            state_callback,
+            output_preroll_event: AtomicPtr::new(ptr::null_mut()),
+            drain_timer: AtomicPtr::new(ptr::null_mut()),
+            output_sample_spec,
+            input_sample_spec,
+            output_frame_count: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+            volume: AtomicU32::new(PULSE_NO_GAIN.to_bits()),
+            state: AtomicU32::new(ffi::CUBEB_STATE_ERROR),
+            input_buffer_manager,
+        });
+
+        // Declared after `stm`, so on error it unlocks before `stm`'s Drop
+        // locks again.
+        let _mainloop_lock = context.mainloop.lock_guard();
+
+        let userdata: *mut c_void = stm.as_mut() as *mut _ as *mut _;
+
+        // Setup output stream
+        if let Some(ref s) = stm.output_stream {
+            s.set_state_callback(check_error, userdata);
+            s.set_write_callback(write_data, userdata);
+
+            let buffer_size_bytes = latency_frames * output_sample_spec.frame_size() as u32;
+
+            let battr = pa_buffer_attr {
+                maxlength: u32::MAX,
+                prebuf: u32::MAX,
+                fragsize: u32::MAX,
+                tlength: buffer_size_bytes * 2,
+                minreq: buffer_size_bytes / 4,
+            };
+            let device_name = super::try_cstr_from(output_device as *const _);
+            let mut stream_flags = pulse::StreamFlags::AUTO_TIMING_UPDATE
+                | pulse::StreamFlags::INTERPOLATE_TIMING
+                | pulse::StreamFlags::START_CORKED
+                | pulse::StreamFlags::ADJUST_LATENCY;
+            if device_name.is_some()
+                || output_stream_params
+                    .unwrap()
+                    .prefs()
+                    .contains(StreamPrefs::DISABLE_DEVICE_SWITCHING)
+            {
+                stream_flags |= pulse::StreamFlags::DONT_MOVE;
+            }
+            if let Err(e) = s.connect_playback(device_name, &battr, stream_flags, None, None) {
+                cubeb_log!("Output stream connect error: {}", e);
+                return Err(Error::Error);
+            }
+        }
+
+        // Set up input stream
+        if let Some(ref s) = stm.input_stream {
+            s.set_state_callback(check_input_error, userdata);
+            s.set_read_callback(read_data, userdata);
+
+            let buffer_size_bytes = latency_frames * input_sample_spec.frame_size() as u32;
+            let battr = pa_buffer_attr {
+                maxlength: u32::MAX,
+                prebuf: u32::MAX,
+                fragsize: buffer_size_bytes,
+                tlength: buffer_size_bytes,
+                minreq: buffer_size_bytes,
+            };
+            let device_name = super::try_cstr_from(input_device as *const _);
+            let mut stream_flags = pulse::StreamFlags::AUTO_TIMING_UPDATE
+                | pulse::StreamFlags::INTERPOLATE_TIMING
+                | pulse::StreamFlags::START_CORKED
+                | pulse::StreamFlags::ADJUST_LATENCY;
+            if device_name.is_some()
+                || input_stream_params
+                    .unwrap()
+                    .prefs()
+                    .contains(StreamPrefs::DISABLE_DEVICE_SWITCHING)
+            {
+                stream_flags |= pulse::StreamFlags::DONT_MOVE;
+            }
+            if let Err(e) = s.connect_record(device_name, &battr, stream_flags) {
+                cubeb_log!("Input stream connect error: {}", e);
+                return Err(Error::Error);
+            }
+        }
+
+        let r = if stm.wait_until_ready() {
+            /* force a timing update now, otherwise timing info does not become valid
+            until some point after initialization has completed. */
+            stm.update_timing_info()
+        } else {
+            false
+        };
+
+        if !r {
+            let error = if stm.input_creation_denied.load(Ordering::Relaxed) {
+                Error::PermissionDenied
+            } else {
+                Error::Error
+            };
+            cubeb_log!("Error while waiting for the stream to be ready");
+            return Err(error);
+        }
+
+        // TODO:
+        if log_enabled() {
+            if let Some(ref output_stream) = stm.output_stream {
+                let output_att = output_stream.get_buffer_attr();
+                cubeb_log!(
+                    "Output buffer attributes maxlength {}, tlength {}, \
+                     prebuf {}, minreq {}, fragsize {}",
+                    output_att.maxlength,
+                    output_att.tlength,
+                    output_att.prebuf,
+                    output_att.minreq,
+                    output_att.fragsize
+                );
             }
 
-            // TODO:
-            if log_enabled() {
-                if let Some(ref output_stream) = stm.output_stream {
-                    let output_att = output_stream.get_buffer_attr();
-                    cubeb_log!(
-                        "Output buffer attributes maxlength {}, tlength {}, \
-                         prebuf {}, minreq {}, fragsize {}",
-                        output_att.maxlength,
-                        output_att.tlength,
-                        output_att.prebuf,
-                        output_att.minreq,
-                        output_att.fragsize
-                    );
-                }
-
-                if let Some(ref input_stream) = stm.input_stream {
-                    let input_att = input_stream.get_buffer_attr();
-                    cubeb_log!(
-                        "Input buffer attributes maxlength {}, tlength {}, \
-                         prebuf {}, minreq {}, fragsize {}",
-                        input_att.maxlength,
-                        input_att.tlength,
-                        input_att.prebuf,
-                        input_att.minreq,
-                        input_att.fragsize
-                    );
-                }
+            if let Some(ref input_stream) = stm.input_stream {
+                let input_att = input_stream.get_buffer_attr();
+                cubeb_log!(
+                    "Input buffer attributes maxlength {}, tlength {}, \
+                     prebuf {}, minreq {}, fragsize {}",
+                    input_att.maxlength,
+                    input_att.tlength,
+                    input_att.prebuf,
+                    input_att.minreq,
+                    input_att.fragsize
+                );
             }
         }
 
